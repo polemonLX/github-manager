@@ -957,9 +957,58 @@ public class WorkflowService {
     }
 
     /**
+     * A stage of the running group that waits before it starts, and when it
+     * is next due: the end of its delay, or its next check of the branch.
+     * Only the workflow's thread uses it.
+     */
+    private static final class PendingStart {
+
+        /**
+         * The stage that waits.
+         */
+        private final InternalWorkflowStageActiveDomain stage;
+
+        /**
+         * Its delay, or the time between its checks of the branch.
+         */
+        private final Duration wait;
+
+        /**
+         * Whether it waits until no run is active on its branch (otherwise a
+         * fixed delay).
+         */
+        private final boolean untilIdle;
+
+        /**
+         * When a wait until idle gives up.
+         */
+        private final Instant deadline;
+
+        /**
+         * When the wait is next due.
+         */
+        private Instant dueAt;
+
+        /**
+         * Checks in a row that found no active run.
+         */
+        private int idleChecks;
+
+        private PendingStart(InternalWorkflowStageActiveDomain stage, Duration wait, boolean untilIdle, Instant deadline, Instant dueAt) {
+            this.stage = stage;
+            this.wait = wait;
+            this.untilIdle = untilIdle;
+            this.deadline = deadline;
+            this.dueAt = dueAt;
+        }
+
+    }
+
+    /**
      * Runs one workflow on a background thread: its stages group by group, a
-     * group's pipelines followed on GitHub until they all succeed. A failing
-     * stage fails the run and the stages after it don't start; stopping
+     * group's pipelines followed on GitHub until they all succeed. The stages
+     * of a group that wait before starting wait side by side. A failing stage
+     * fails the run and the stages that haven't started don't; stopping
      * interrupts the wait.
      */
     private final class Worker {
@@ -1036,97 +1085,130 @@ public class WorkflowService {
 
         /**
          * Runs a group of stages: starts them all, then waits until its
-         * pipelines' runs have succeeded.
+         * pipelines' runs have succeeded. A stage without a wait starts right
+         * away; the stages that wait do it side by side, each starting as soon
+         * as its own wait is over, so one stage's wait never holds up another's.
+         * Waits due at the same instant are handled in stage order.
          *
          * @param group the stages, in order
          * @throws InterruptedException if the workflow is stopped
-         * @throws IllegalStateException if a stage fails
+         * @throws IllegalStateException if a stage fails (the stages of the
+         *                               group still waiting then don't start)
          */
         private void runGroup(List<InternalWorkflowStageActiveDomain> group) throws InterruptedException {
             String token = authService.getGithubToken(userId);
-            for (InternalWorkflowStageActiveDomain stage : group) {
-                checkStopped();
-                waitBefore(stage, token);
-                startStage(stage, token);
+            List<PendingStart> waiting = new ArrayList<>();
+            try {
+                for (InternalWorkflowStageActiveDomain stage : group) {
+                    checkStopped();
+                    PendingStart pending = beginWait(stage, token);
+                    if (pending == null)
+                        startStage(stage, token);
+                    else
+                        waiting.add(pending);
+                }
+
+                while (!waiting.isEmpty()) {
+                    PendingStart next = waiting.getFirst();
+                    for (PendingStart pending : waiting) {
+                        if (pending.dueAt.isBefore(next.dueAt))
+                            next = pending;
+                    }
+                    Duration left = Duration.between(clock.instant(), next.dueAt);
+                    if (left.isPositive())
+                        sleeper.sleep(left);
+                    checkStopped();
+
+                    if (waitIsOver(next, token)) {
+                        waiting.remove(next);
+                        next.stage.setNote(null);
+                        startStage(next.stage, token);
+                    }
+                }
+            } finally {
+                for (PendingStart pending : waiting)
+                    pending.stage.setNote(null);
             }
             waitForPipelines(group, token);
         }
 
         /**
-         * Waits before a stage starts, as the stage asks: a fixed delay, or
-         * until no run is active on its branch. The stage shows as running
-         * meanwhile, with a note saying what it waits for.
+         * Starts the wait a stage asks for before it starts: a fixed delay, or
+         * until no run is active on its branch ({@code main} when it has none).
+         * The stage shows as running meanwhile, with a note saying what it
+         * waits for.
          *
          * @param stage the stage about to start
          * @param token the GitHub token to authenticate with
-         * @throws InterruptedException  if the workflow is stopped
-         * @throws IllegalStateException if the branch isn't idle within the
-         *                               wait timeout (the stage is marked failed)
+         * @return the wait, or {@code null} when the stage doesn't wait
          */
-        private void waitBefore(InternalWorkflowStageActiveDomain stage, String token) throws InterruptedException {
+        private PendingStart beginWait(InternalWorkflowStageActiveDomain stage, String token) {
             InternalWorkflowStageActiveDomain.WaitMode mode = stage.getWaitMode();
             if (mode == null || mode == InternalWorkflowStageActiveDomain.WaitMode.NONE)
-                return;
+                return null;
 
             Duration wait = waitOf(stage);
+            Instant now = clock.instant();
             stage.setStatus(StageStatus.RUNNING);
+            if (mode == InternalWorkflowStageActiveDomain.WaitMode.DELAY) {
+                stage.setNote("Waiting " + wait.toSeconds() + " s before starting");
+                return new PendingStart(stage, wait, false, now.plus(pacing.waitTimeout()), now.plus(wait));
+            }
+
             try {
-                if (mode == InternalWorkflowStageActiveDomain.WaitMode.DELAY) {
-                    stage.setNote("Waiting " + wait.toSeconds() + " s before starting");
-                    sleeper.sleep(wait);
-                } else {
-                    waitUntilIdle(stage, wait, token);
-                }
+                Instant firstCheck = now.plus(nextIdleCheckIn(wait, token));
+                stage.setNote("Waiting " + wait.toSeconds() + " s before checking the runs on " + refOf(stage));
+                return new PendingStart(stage, wait, true, now.plus(pacing.waitTimeout()), firstCheck);
             } catch (RuntimeException e) {
                 stage.finish(StageStatus.FAILED, e.getMessage(), clock.instant());
                 throw e;
-            } finally {
-                stage.setNote(null);
             }
         }
 
         /**
-         * Waits until no run is active on the stage's branch ({@code main}
-         * when it has none): checks every {@code wait}, and returns once
-         * {@code IDLE_CHECKS} checks in a row found none. A check GitHub
-         * doesn't answer doesn't count as idle.
+         * Handles a wait that is due: a delay is over; a wait until idle
+         * checks the runs on the branch, and is over once {@code IDLE_CHECKS}
+         * checks in a row found none (a check GitHub doesn't answer doesn't
+         * count as idle); otherwise it is due again a wait later.
          *
-         * @param stage the stage about to start
-         * @param wait  the time between checks
-         * @param token the GitHub token to authenticate with
-         * @throws InterruptedException  if the workflow is stopped
-         * @throws IllegalStateException if the branch isn't idle within the wait timeout
+         * @param pending the wait that is due
+         * @param token   the GitHub token to authenticate with
+         * @return {@code true} when the stage can start now
+         * @throws IllegalStateException if the branch isn't idle within the
+         *                               wait timeout (the stage is marked failed)
          */
-        private void waitUntilIdle(InternalWorkflowStageActiveDomain stage, Duration wait, String token) throws InterruptedException {
+        private boolean waitIsOver(PendingStart pending, String token) {
+            if (!pending.untilIdle)
+                return true;
+
+            InternalWorkflowStageActiveDomain stage = pending.stage;
             String owner = stage.getRepository().getOwner();
             String name = stage.getRepository().getName();
             String branch = refOf(stage);
-            Instant deadline = clock.instant().plus(pacing.waitTimeout());
-
-            stage.setNote("Waiting " + wait.toSeconds() + " s before checking the runs on " + branch);
-            int idleChecks = 0;
-            while (true) {
-                sleeper.sleep(nextIdleCheckIn(wait, token));
-                checkStopped();
-
+            try {
                 List<WorkflowRunAPI> active = gitHubClient.getActiveRuns(owner, name, branch, token);
                 if (active == null) {
-                    idleChecks = 0;
+                    pending.idleChecks = 0;
                     stage.setNote("Couldn't check the runs on " + branch + ", trying again");
                 } else if (active.isEmpty()) {
-                    if (++idleChecks >= IDLE_CHECKS) {
+                    if (++pending.idleChecks >= IDLE_CHECKS) {
                         log.debug("Branch {} of {}/{} is idle", branch, owner, name);
-                        return;
+                        return true;
                     }
                     stage.setNote("No run active on " + branch + ", checking once more");
                 } else {
-                    idleChecks = 0;
+                    pending.idleChecks = 0;
                     stage.setNote("Waiting for " + active.size() + " run(s) on " + branch + " to finish");
                 }
 
-                if (!clock.instant().isBefore(deadline))
+                if (!clock.instant().isBefore(pending.deadline))
                     throw new IllegalStateException("Runs still active on " + branch + " of " + owner + "/" + name
                             + " after " + pacing.waitTimeout().toMinutes() + " min");
+                pending.dueAt = clock.instant().plus(nextIdleCheckIn(pending.wait, token));
+                return false;
+            } catch (RuntimeException e) {
+                stage.finish(StageStatus.FAILED, e.getMessage(), clock.instant());
+                throw e;
             }
         }
 

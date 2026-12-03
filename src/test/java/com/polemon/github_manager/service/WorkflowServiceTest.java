@@ -688,6 +688,88 @@ class WorkflowServiceTest {
     }
 
     @Test
+    void theWaitsOfAGroupRunSideBySide() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        List<InternalWorkflowStageDTO> stages = new ArrayList<>();
+        for (String repository : List.of("kafka", "http", "diameter")) {
+            InternalWorkflowStageDTO stage = waiting(pipeline(), WaitMode.UNTIL_IDLE, 20);
+            stage.setRepository(new RepositoryDTO("polemonLX", repository));
+            stage.setRunMode(RunMode.WITH_PREVIOUS);
+            stages.add(stage);
+        }
+        when(gitHubClient.findDispatchedRun(anyString(), anyString(), anyString(), anyString(), any(), anyString()))
+                .thenReturn(run(7, "completed", "success"));
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", stages));
+        runQueued();
+
+        assertEquals(List.of(Duration.ofSeconds(20), Duration.ofSeconds(20), Duration.ofSeconds(10)), sleeps);
+        for (String repository : List.of("kafka", "http", "diameter")) {
+            verify(gitHubClient, times(2)).getActiveRuns("polemonLX", repository, "main", "t1");
+            verify(gitHubClient).findDispatchedRun("polemonLX", repository, "release.yml", "main", START.plusSeconds(40).minusSeconds(10), "t1");
+        }
+        InternalWorkflowActiveDTO run = only("u1");
+        assertEquals("succeeded", run.getStatus());
+        assertEquals(List.of("succeeded", "succeeded", "succeeded"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+    }
+
+    @Test
+    void aStageOfAGroupStartsAsSoonAsItsOwnWaitIsOver() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO longDelay = waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.DELAY, 45);
+        InternalWorkflowStageDTO shortDelay = waiting(commit(CommitOperation.SET_FILE_CONTENT, "B"), WaitMode.DELAY, 10);
+        shortDelay.setRunMode(RunMode.WITH_PREVIOUS);
+        InternalWorkflowStageDTO noWait = commit(CommitOperation.SET_FILE_CONTENT, "C");
+        noWait.setRunMode(RunMode.WITH_PREVIOUS);
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(longDelay, shortDelay, noWait)));
+        runQueued();
+
+        InOrder order = inOrder(gitHubClient);
+        order.verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString());
+        order.verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("B"), any(), any(), anyString(), any(), anyString());
+        order.verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("A"), any(), any(), anyString(), any(), anyString());
+        assertEquals(List.of(Duration.ofSeconds(10), Duration.ofSeconds(35)), sleeps);
+        assertEquals("succeeded", only("u1").getStatus());
+    }
+
+    @Test
+    void aWaitThatFailsKeepsTheStagesOfItsGroupStillWaitingFromStarting() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO neverIdle = waiting(pipeline(), WaitMode.UNTIL_IDLE, 60);
+        InternalWorkflowStageDTO soon = waiting(commit(CommitOperation.SET_FILE_CONTENT, "B"), WaitMode.DELAY, 30);
+        soon.setRunMode(RunMode.WITH_PREVIOUS);
+        InternalWorkflowStageDTO late = waiting(commit(CommitOperation.SET_FILE_CONTENT, "C"), WaitMode.DELAY, 3600);
+        late.setRunMode(RunMode.WITH_PREVIOUS);
+        when(gitHubClient.getActiveRuns(anyString(), anyString(), anyString(), anyString())).thenReturn(List.of(run(1, "queued", null)));
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(neverIdle, soon, late)));
+        runQueued();
+
+        verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("B"), any(), any(), anyString(), any(), anyString());
+        verify(gitHubClient, never()).updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString());
+        verify(gitHubClient, never()).dispatchWorkflow(anyString(), anyString(), anyString(), anyString(), anyString());
+        InternalWorkflowActiveDTO run = only("u1");
+        assertEquals("failed", run.getStatus());
+        assertEquals("Runs still active on main of polemonLX/auth after 60 min", run.getError());
+        assertEquals(List.of("failed", "succeeded", "stopped"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertTrue(run.getStages().stream().allMatch(stage -> stage.getNote() == null));
+    }
+
+    @Test
+    void aWaitThatCantBeginFailsItsStage() throws InvalidWorkflowException {
+        when(gitHubClient.getRateLimit("t1")).thenThrow(new IllegalStateException("rate limit unreadable"));
+
+        InternalWorkflowActiveDTO run = runOne(waiting(pipeline(), WaitMode.UNTIL_IDLE, 30));
+
+        assertEquals("failed", run.getStatus());
+        assertEquals("rate limit unreadable", run.getError());
+        assertEquals("failed", run.getStages().getFirst().getStatus());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient, never()).getActiveRuns(anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
     void aMergeMergesTheBranchIntoMainWithADefaultMessage() throws InvalidWorkflowException {
         when(gitHubClient.merge(anyString(), anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(new MergeAPI(201, null));
         InternalWorkflowStageDTO merge = commit(CommitOperation.MERGE, null);
