@@ -398,6 +398,11 @@ document.addEventListener('click', function (event) {
             return;
 
         const runtimeStages = wfCollectStartValues();
+        const waitProblem = wfWaitProblem(runtimeStages);
+        if (waitProblem) {
+            alert(waitProblem);
+            return;
+        }
 
         fetch('/workflows/start', {
             method: 'POST',
@@ -413,7 +418,11 @@ document.addEventListener('click', function (event) {
                     wfStartWorkflowName = null;
                     refreshContent();
                 } else {
-                    alert('Error starting workflow');
+                    // A refused start answers the startWorkflowError fragment: show its text.
+                    response.text().then(html => {
+                        const reason = new DOMParser().parseFromString(html, 'text/html').body.textContent.trim();
+                        alert(reason || 'Error starting workflow');
+                    });
                 }
             })
             .catch(error => {
@@ -572,7 +581,10 @@ function wfBuildStartStageRow(d, index) {
         commitMessage: d.commitMessage || null,
         versionPart: d.versionPart || null,
         workflowUrl: d.workflowUrl || null,
-        runMode: d.runMode || null
+        runMode: d.runMode || null,
+        mergeBase: d.mergeBase || null,
+        waitMode: d.waitMode || null,
+        waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
     });
 
     // Header: index + stage summary, mirroring the card's stage description.
@@ -597,6 +609,8 @@ function wfBuildStartStageRow(d, index) {
             detail.textContent = 'find & replace (regex)';
         else if (d.commitOperation === 'SET_FILE_CONTENT')
             detail.textContent = 'set file content';
+        else if (d.commitOperation === 'MERGE')
+            detail.textContent = 'merge into another branch';
     } else {
         detail.textContent = 'pipeline: ' + (d.workflowUrl || '');
     }
@@ -611,15 +625,25 @@ function wfBuildStartStageRow(d, index) {
     const fields = document.createElement('div');
     fields.className = 'wf-start-stage-fields';
 
-    // Branch: applies to both commit and pipeline stages.
+    // Branch: applies to both commit and pipeline stages; a merge merges it.
     const configured = d.targetBranch || '';
+    const isMerge = isCommit && d.commitOperation === 'MERGE';
     fields.appendChild(wfStartField(
-        'Branch',
+        isMerge ? 'Branch to merge' : 'Branch',
         wfStartBranchSelect(repoKey, configured),
         configured
             ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
             : 'Not set at creation — choose the branch to run on.'
     ));
+
+    // Wait before the stage starts: can be turned on or off for this run.
+    const waitMode = d.waitMode || 'NONE';
+    const seconds = wfStartNumber('wf-start-wait-seconds', d.waitSeconds || 30);
+    const secondsField = wfStartField('Seconds (the delay, or the time between checks)', seconds);
+    secondsField.classList.add('wf-start-wait-seconds-field');
+    secondsField.style.display = waitMode === 'NONE' ? 'none' : 'flex';
+    fields.appendChild(wfStartField('Wait before starting', wfWaitModeButtons('wf-start-wait-mode', waitMode)));
+    fields.appendChild(secondsField);
 
     if (isCommit) {
         if (d.commitOperation === 'BUMP_MAVEN_VERSION') {
@@ -642,6 +666,11 @@ function wfBuildStartStageRow(d, index) {
                 wfStartTextarea('wf-start-content', d.commitContent, 'New file content')));
             fields.appendChild(wfStartField('Commit message',
                 wfStartInput('wf-start-message', d.commitMessage, 'e.g. chore: update file')));
+        } else if (d.commitOperation === 'MERGE') {
+            fields.appendChild(wfStartField('Merge into',
+                wfStartInput('wf-start-merge-base', d.mergeBase, 'main')));
+            fields.appendChild(wfStartField('Commit message',
+                wfStartInput('wf-start-message', d.commitMessage, 'Merge <branch> into <base>')));
         }
     }
 
@@ -671,7 +700,10 @@ function wfCollectStartValues() {
         const pattern = edited('.wf-start-pattern');
         const content = edited('.wf-start-content');
         const message = edited('.wf-start-message');
+        const mergeBase = edited('.wf-start-merge-base');
         const activePart = row.querySelector('.wf-start-version-part .wf-runmode-btn.active');
+        const activeWait = row.querySelector('.wf-start-wait-mode .wf-runmode-btn.active');
+        const seconds = edited('.wf-start-wait-seconds');
 
         return {
             repository: base.repository,
@@ -684,9 +716,68 @@ function wfCollectStartValues() {
             commitMessage: message !== undefined ? message : (base.commitMessage || null),
             versionPart: activePart ? activePart.dataset.value : (base.versionPart || null),
             workflowUrl: base.workflowUrl || null,
-            runMode: base.runMode || null
+            runMode: base.runMode || null,
+            mergeBase: mergeBase !== undefined ? mergeBase : (base.mergeBase || null),
+            waitMode: activeWait ? activeWait.dataset.value : (base.waitMode || null),
+            waitSeconds: seconds ? parseInt(seconds, 10) : (base.waitSeconds || null)
         };
     });
+}
+
+// Checks the waits of a list of stages before they are sent: the seconds must
+// be a whole number from 5 to 3600 when the stage waits. Answers the problem,
+// or null when there is none.
+function wfWaitProblem(stages) {
+    for (let i = 0; i < stages.length; i++) {
+        const stage = stages[i];
+        if (!stage.waitMode || stage.waitMode === 'NONE')
+            continue;
+        const seconds = stage.waitSeconds;
+        if (seconds !== null && (isNaN(seconds) || seconds < 5 || seconds > 3600))
+            return 'Stage ' + (i + 1) + ': the wait must be between 5 and 3600 seconds.';
+    }
+    return null;
+}
+
+// Builds the segmented wait-mode toggle (no wait / fixed delay / until no
+// runs on the branch), with the given mode active.
+function wfWaitModeButtons(className, active) {
+    const group = document.createElement('div');
+    group.className = 'wf-runmode ' + className;
+
+    [['NONE', 'No wait'], ['DELAY', 'Fixed delay'], ['UNTIL_IDLE', 'Until no runs on the branch']].forEach(function (pair) {
+        const btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'wf-runmode-btn';
+        btn.dataset.value = pair[0];
+        btn.textContent = pair[1];
+        if (pair[0] === active)
+            btn.classList.add('active');
+        group.appendChild(btn);
+    });
+    return group;
+}
+
+// Builds a number input for the wait in seconds.
+function wfStartNumber(className, value) {
+    const input = document.createElement('input');
+    input.type = 'number';
+    input.min = '5';
+    input.max = '3600';
+    input.className = 'form-control ' + className;
+    input.value = value;
+    return input;
+}
+
+// The text that tells how a stage waits before it starts, appended to its
+// summary; empty when it doesn't wait.
+function wfWaitText(stage) {
+    const seconds = stage.waitSeconds || 30;
+    if (stage.waitMode === 'DELAY')
+        return ' · waits ' + seconds + ' s first';
+    if (stage.waitMode === 'UNTIL_IDLE')
+        return ' · waits until no runs on the branch (checks every ' + seconds + ' s)';
+    return '';
 }
 
 // Resets the builder to a clean "create new workflow" state.
@@ -740,9 +831,9 @@ function wfLoadWorkflowIntoBuilder(card) {
     const name = cardName ? cardName.textContent.trim() : '';
     if (nameEl) {
         nameEl.value = name;
-        // The backend matches the workflow to update by name, so the name is
-        // locked while editing - changing it would create/miss instead of update.
-        nameEl.readOnly = true;
+        // The name can change: the update sends the original name too, which
+        // the backend uses to find the workflow.
+        nameEl.readOnly = false;
     }
 
     Array.prototype.forEach.call(card.querySelectorAll('.workflow-card-stage'), function (li, i) {
@@ -758,7 +849,10 @@ function wfLoadWorkflowIntoBuilder(card) {
             commitMessage: d.commitMessage || null,
             versionPart: d.versionPart || null,
             workflowUrl: d.workflowUrl || null,
-            runMode: d.runMode || null
+            runMode: d.runMode || null,
+            mergeBase: d.mergeBase || null,
+            waitMode: d.waitMode || null,
+            waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
         };
         list.appendChild(wfBuildStageItem(stage, i + 1));
     });
@@ -786,13 +880,16 @@ function wfTaskFieldsToggle() {
     const commit = document.getElementById('wfCommitFields');
     const pipeline = document.getElementById('wfPipelineFields');
     const branch = document.getElementById('wfBranchField');
+    const wait = document.getElementById('wfWaitField');
     if (commit)
         commit.style.display = (task.value === 'COMMIT') ? 'flex' : 'none';
     if (pipeline)
         pipeline.style.display = (task.value === 'WORKFLOW') ? 'flex' : 'none';
-    // Target branch is relevant to both tasks, so it shows for either.
+    // Target branch and the wait are relevant to both tasks, so they show for either.
     if (branch)
         branch.style.display = task.value ? 'flex' : 'none';
+    if (wait)
+        wait.style.display = task.value ? 'flex' : 'none';
 
     if (task.value === 'COMMIT')
         wfCommitOpToggle();
@@ -851,16 +948,20 @@ function wfCommitOpToggle() {
         return;
 
     const isBump = op.value === 'BUMP_MAVEN_VERSION';
+    const isMerge = op.value === 'MERGE';
 
     // Maven version bump asks for nothing else - file, message and the amount
-    // are all decided when the workflow runs.
+    // are all decided when the workflow runs. A merge has no file.
     const fileField = document.getElementById('wfCommitFileField');
     const messageField = document.getElementById('wfCommitMessageField');
     const findReplace = document.getElementById('wfFindReplaceFields');
     const setContent = document.getElementById('wfSetContentFields');
+    const merge = document.getElementById('wfMergeFields');
 
     if (fileField)
-        fileField.style.display = isBump ? 'none' : 'flex';
+        fileField.style.display = (isBump || isMerge) ? 'none' : 'flex';
+    if (merge)
+        merge.style.display = isMerge ? 'flex' : 'none';
     if (messageField)
         messageField.style.display = isBump ? 'none' : 'flex';
     if (findReplace)
@@ -883,9 +984,17 @@ function wfUpdateRunModeVisibility() {
     field.style.display = list.children.length > 0 ? 'flex' : 'none';
 }
 
+// Shows the wait's seconds only when the builder's stage waits.
+function wfWaitToggle() {
+    const active = document.querySelector('#wfWaitMode .wf-runmode-btn.active');
+    const field = document.getElementById('wfWaitSecondsField');
+    if (field)
+        field.style.display = (active && active.dataset.value !== 'NONE') ? 'flex' : 'none';
+}
+
 function wfResetEditor() {
     ['wfRepo', 'wfTask', 'wfPipeline', 'wfTargetBranch', 'wfCommitFile',
-        'wfFrPattern', 'wfFrReplacement', 'wfScContent', 'wfCommitMessage'].forEach(function (id) {
+        'wfFrPattern', 'wfFrReplacement', 'wfScContent', 'wfCommitMessage', 'wfMergeBase'].forEach(function (id) {
         const el = document.getElementById(id);
         if (el)
             el.value = '';
@@ -912,6 +1021,18 @@ function wfResetEditor() {
             btn.classList.toggle('active', btn.dataset.value === 'PATCH');
         });
     }
+
+    // Reset the wait to none, 30 seconds.
+    const waitGroup = document.getElementById('wfWaitMode');
+    if (waitGroup) {
+        Array.prototype.forEach.call(waitGroup.querySelectorAll('.wf-runmode-btn'), function (btn) {
+            btn.classList.toggle('active', btn.dataset.value === 'NONE');
+        });
+    }
+    const waitSeconds = document.getElementById('wfWaitSeconds');
+    if (waitSeconds)
+        waitSeconds.value = '30';
+    wfWaitToggle();
 }
 
 function wfRenumberStages() {
@@ -949,6 +1070,9 @@ function wfBuildStageItem(stage, index) {
     setData('versionPart', stage.versionPart);
     setData('workflowUrl', stage.workflowUrl);
     setData('runMode', stage.runMode);
+    setData('mergeBase', stage.mergeBase);
+    setData('waitMode', stage.waitMode);
+    setData('waitSeconds', stage.waitSeconds);
 
     const summary = document.createElement('div');
     summary.className = 'wf-stage-summary';
@@ -973,14 +1097,17 @@ function wfBuildStageItem(stage, index) {
             detailText = 'bump Maven version' + (stage.versionPart ? ' (' + stage.versionPart.toLowerCase() + ')' : '');
         else if (stage.commitOperation === 'FIND_AND_REPLACE_REGEX')
             detailText = 'replace /' + stage.commitFindRegex + '/ in ' + stage.commitFilePath;
+        else if (stage.commitOperation === 'MERGE')
+            detailText = 'merge ' + (stage.targetBranch || 'the branch chosen at start') + ' into ' + (stage.mergeBase || 'main');
         else
             detailText = 'set content of ' + stage.commitFilePath;
     } else {
         detailText = 'pipeline: ' + stage.workflowUrl;
     }
-    if (stage.targetBranch) {
+    if (stage.targetBranch && stage.commitOperation !== 'MERGE') {
         detailText += ' on ' + stage.targetBranch;
     }
+    detailText += wfWaitText(stage);
     if (stage.runMode)
         detailText += ' · ' + (stage.runMode === 'WITH_PREVIOUS' ? 'with previous' : 'after previous');
     detail.textContent = detailText;
@@ -1024,7 +1151,10 @@ function wfCollectStages() {
             commitMessage: d.commitMessage || null,
             versionPart: d.versionPart || null,
             workflowUrl: d.workflowUrl || null,
-            runMode: d.runMode || null
+            runMode: d.runMode || null,
+            mergeBase: d.mergeBase || null,
+            waitMode: d.waitMode || null,
+            waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
         };
     });
 }
@@ -1181,7 +1311,7 @@ document.addEventListener('click', function (event) {
     if (!target)
         return;
 
-    // Run-mode toggle (after / with previous)
+    // Segmented toggles (run mode, version part, wait mode)
     if (target.classList && target.classList.contains('wf-runmode-btn')) {
         const group = target.parentElement;
         if (group) {
@@ -1190,6 +1320,16 @@ document.addEventListener('click', function (event) {
             });
         }
         target.classList.add('active');
+
+        // The wait's seconds show only when the stage waits.
+        if (group && group.id === 'wfWaitMode')
+            wfWaitToggle();
+        if (group && group.classList.contains('wf-start-wait-mode')) {
+            const row = group.closest('.wf-start-stage');
+            const seconds = row ? row.querySelector('.wf-start-wait-seconds-field') : null;
+            if (seconds)
+                seconds.style.display = target.dataset.value === 'NONE' ? 'none' : 'flex';
+        }
         return;
     }
 
@@ -1227,12 +1367,28 @@ document.addEventListener('click', function (event) {
             commitMessage: null,
             versionPart: null,
             workflowUrl: null,
-            runMode: isFirst ? null : (activeRunBtn ? activeRunBtn.dataset.value : 'AFTER_PREVIOUS_FINISHES')
+            runMode: isFirst ? null : (activeRunBtn ? activeRunBtn.dataset.value : 'AFTER_PREVIOUS_FINISHES'),
+            mergeBase: null,
+            waitMode: null,
+            waitSeconds: null
         };
 
         // Target branch applies to both Commit and Pipeline tasks.
         const branch = document.getElementById('wfTargetBranch');
         stage.targetBranch = branch ? branch.value.trim() || null : null;
+
+        // The wait applies to both tasks too; no wait is left out of the stage.
+        const activeWaitBtn = document.querySelector('#wfWaitMode .wf-runmode-btn.active');
+        if (activeWaitBtn && activeWaitBtn.dataset.value !== 'NONE') {
+            const waitSeconds = document.getElementById('wfWaitSeconds');
+            const seconds = waitSeconds ? parseInt(waitSeconds.value, 10) : 30;
+            if (isNaN(seconds) || seconds < 5 || seconds > 3600) {
+                alert('The wait must be between 5 and 3600 seconds.');
+                return;
+            }
+            stage.waitMode = activeWaitBtn.dataset.value;
+            stage.waitSeconds = seconds;
+        }
 
         if (task.value === 'COMMIT') {
             const op = document.getElementById('wfCommitOp');
@@ -1275,6 +1431,9 @@ document.addEventListener('click', function (event) {
                 }
                 stage.commitFilePath = filePath;
                 stage.commitContent = content.value;
+            } else if (stage.commitOperation === 'MERGE') {
+                const mergeBase = document.getElementById('wfMergeBase');
+                stage.mergeBase = mergeBase ? mergeBase.value.trim() || null : null;
             }
         } else if (task.value === 'WORKFLOW') {
             const pipeline = document.getElementById('wfPipeline');
@@ -1323,6 +1482,10 @@ document.addEventListener('click', function (event) {
 
         const url = editMode ? '/workflows/update' : '/workflows/save';
         const method = editMode ? 'PATCH' : 'POST';
+        // In edit mode, the original name finds the workflow even when it is renamed.
+        const body = {name: name, stages: stages};
+        if (editMode && builder.dataset.originalName)
+            body.originalName = builder.dataset.originalName;
 
         fetch(url, {
             method: method,
@@ -1330,7 +1493,7 @@ document.addEventListener('click', function (event) {
                 'Content-Type': 'application/json',
                 'HX-Request': 'true'
             },
-            body: JSON.stringify({name: name, stages: stages})
+            body: JSON.stringify(body)
         })
             .then(response => {
                 const contentType = response.headers.get('content-type') || '';

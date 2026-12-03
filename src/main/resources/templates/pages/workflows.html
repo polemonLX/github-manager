@@ -129,6 +129,15 @@
                         </div>
                     </div>
 
+                    <!-- merge: the target branch is merged into this one -->
+                    <div class="wf-op-fields" id="wfMergeFields" style="display: none;">
+                        <div class="wf-field">
+                            <label for="wfMergeBase">Merge into</label>
+                            <input type="text" class="form-control" id="wfMergeBase" placeholder="main">
+                            <div class="wf-start-hint">The target branch is merged into this branch, with a merge commit.</div>
+                        </div>
+                    </div>
+
                     <div class="wf-field" id="wfCommitMessageField">
                         <label for="wfCommitMessage">Commit message</label>
                         <input type="text" class="form-control" id="wfCommitMessage" placeholder="e.g. chore: bump version">
@@ -148,6 +157,22 @@
                                         th:attr="data-repo=${repo.owner + '/' + repo.name}"></option>
                             </th:block>
                         </select>
+                    </div>
+                </div>
+
+                <!-- Wait before the stage starts: shown once a task is chosen -->
+                <div class="wf-field" id="wfWaitField" style="display: none;">
+                    <label>Wait before starting</label>
+                    <div class="wf-runmode" id="wfWaitMode">
+                        <button type="button" class="wf-runmode-btn"
+                                th:each="waitMode : ${waitModes}"
+                                th:classappend="${waitMode.name() == 'NONE'} ? 'active'"
+                                th:attr="data-value=${waitMode.name()}"
+                                th:text="${waitMode.label}"></button>
+                    </div>
+                    <div class="wf-wait-seconds" id="wfWaitSecondsField" style="display: none;">
+                        <label for="wfWaitSeconds">Seconds (the delay, or the time between checks)</label>
+                        <input type="number" class="form-control" id="wfWaitSeconds" min="5" max="3600" value="30">
                     </div>
                 </div>
 
@@ -218,7 +243,10 @@
                              data-commit-message=${stage.commitMessage},
                              data-version-part=${stage.versionPart != null ? stage.versionPart.name() : null},
                              data-workflow-url=${stage.workflowUrl},
-                             data-run-mode=${stage.runMode != null ? stage.runMode.name() : null}">
+                             data-run-mode=${stage.runMode != null ? stage.runMode.name() : null},
+                             data-merge-base=${stage.mergeBase},
+                             data-wait-mode=${stage.waitMode != null ? stage.waitMode.name() : null},
+                             data-wait-seconds=${stage.waitSeconds}">
                     <span class="wf-stage-index" th:text="${iter.index + 1}"></span>
                     <div class="workflow-card-stage-text">
                         <div class="wf-stage-title"
@@ -231,11 +259,19 @@
                                       th:text="'replace /' + ${stage.commitFindRegex} + '/ in ' + ${stage.commitFilePath}"></span>
                                 <span th:if="${stage.commitOperation != null and stage.commitOperation.name() == 'SET_FILE_CONTENT'}"
                                       th:text="'set content of ' + ${stage.commitFilePath}"></span>
+                                <span th:if="${stage.commitOperation != null and stage.commitOperation.name() == 'MERGE'}"
+                                      th:text="'merge ' + ${stage.targetBranch ?: 'the branch chosen at start'} + ' into ' + ${stage.mergeBase ?: 'main'}"></span>
                             </th:block>
                             <th:block th:unless="${stage.task.name() == 'COMMIT'}">
                                 <span th:text="'pipeline: ' + ${stage.workflowUrl}"></span>
                             </th:block>
-                            <span th:if="${stage.targetBranch != null and !stage.targetBranch.isEmpty()}" th:text="' on ' + ${stage.targetBranch}"></span>
+                            <span th:if="${stage.targetBranch != null and !stage.targetBranch.isEmpty()
+                                           and (stage.commitOperation == null or stage.commitOperation.name() != 'MERGE')}"
+                                  th:text="' on ' + ${stage.targetBranch}"></span>
+                            <span th:if="${stage.waitMode != null and stage.waitMode.name() == 'DELAY'}"
+                                  th:text="' · waits ' + ${stage.waitSeconds ?: 30} + ' s first'"></span>
+                            <span th:if="${stage.waitMode != null and stage.waitMode.name() == 'UNTIL_IDLE'}"
+                                  th:text="' · waits until no runs on the branch (checks every ' + ${stage.waitSeconds ?: 30} + ' s)'"></span>
                         </div>
                     </div>
                     <span th:if="${stage.runMode != null}" class="workflow-run-mode-badge"

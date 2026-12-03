@@ -75,6 +75,21 @@ public class InternalWorkflowStageDTO {
     private RunMode runMode;
 
     /**
+     * For a merge commit, the branch the stage's branch is merged into; {@code null} means {@code main}.
+     */
+    private String mergeBase;
+
+    /**
+     * What the stage waits for before it starts; {@code null} means {@link WaitMode#NONE}.
+     */
+    private WaitMode waitMode;
+
+    /**
+     * For a wait, the delay, or the time between checks on GitHub, in seconds; {@code null} means 30.
+     */
+    private Integer waitSeconds;
+
+    /**
      * The kind of action a stage performs.
      */
     @Getter
@@ -104,7 +119,9 @@ public class InternalWorkflowStageDTO {
         /** Replaces text matching a regular expression. */
         FIND_AND_REPLACE_REGEX("Find & replace (regex)"),
         /** Overwrites a file with fixed content. */
-        SET_FILE_CONTENT("Set file content");
+        SET_FILE_CONTENT("Set file content"),
+        /** Merges the stage's branch into another branch, with a merge commit. */
+        MERGE("Merge into another branch");
 
         /**
          * Human-readable label shown in the UI.
@@ -132,6 +149,28 @@ public class InternalWorkflowStageDTO {
         private final String label;
 
         RunMode(String label) {
+            this.label = label;
+        }
+    }
+
+    /**
+     * What a stage waits for before it starts.
+     */
+    @Getter
+    public enum WaitMode {
+        /** Starts right away. */
+        NONE("No wait"),
+        /** Waits a fixed number of seconds. */
+        DELAY("Fixed delay"),
+        /** Waits until no Actions run is active on the stage's branch. */
+        UNTIL_IDLE("Until no runs on the branch");
+
+        /**
+         * Human-readable label shown in the UI.
+         */
+        private final String label;
+
+        WaitMode(String label) {
             this.label = label;
         }
     }

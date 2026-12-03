@@ -74,6 +74,20 @@ class DashboardPageTest {
     }
 
     @Test
+    void aStageWaitingBeforeItStartsShowsWhatItWaitsFor() {
+        InternalWorkflowActiveDTO run = run("release", "running", true);
+        InternalWorkflowStageActiveDTO waiting = stage(0, "running", false, null, null);
+        waiting.setNote("Waiting for 2 run(s) on dev to finish");
+        run.setStages(List.of(waiting, stage(1, "waiting", false, null, null)));
+
+        String html = squash(render("active-workflow-content", Map.of("activeWorkflows", List.of(run), "anyWorkflowActive", true,
+                "activeWorkflowRefreshIntervalSeconds", 7)));
+
+        assertTrue(html.contains("<div class=\"aw-stage-note\">Waiting for 2 run(s) on dev to finish</div>"));
+        assertTrue(html.indexOf("aw-stage-note") == html.lastIndexOf("aw-stage-note"));
+    }
+
+    @Test
     void endedRunsShowHowTheyEndedAndCanBeDismissed() {
         InternalWorkflowActiveDTO failed = run("release", "failed", false);
         failed.setFinishedAtText("10:05:00 11/11/2026");

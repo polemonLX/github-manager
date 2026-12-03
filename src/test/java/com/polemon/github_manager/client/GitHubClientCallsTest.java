@@ -2,11 +2,13 @@ package com.polemon.github_manager.client;
 
 import com.polemon.github_manager.model.dto.api.BranchAPI;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
+import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.PackageAPI;
 import com.polemon.github_manager.model.dto.api.PullRequestAPI;
 import com.polemon.github_manager.model.dto.api.RateLimitAPI;
 import com.polemon.github_manager.model.dto.api.TagAPI;
 import com.polemon.github_manager.model.dto.api.WorkflowAPI;
+import com.polemon.github_manager.model.dto.api.WorkflowRunAPI;
 import org.junit.jupiter.api.Test;
 import org.springframework.http.HttpMethod;
 import org.springframework.http.HttpStatus;
@@ -14,6 +16,7 @@ import org.springframework.http.MediaType;
 import org.springframework.test.web.client.MockRestServiceServer;
 import org.springframework.web.client.RestTemplate;
 
+import java.io.IOException;
 import java.nio.charset.StandardCharsets;
 import java.time.Instant;
 import java.util.Base64;
@@ -29,6 +32,7 @@ import static org.springframework.test.web.client.match.MockRestRequestMatchers.
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.header;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.method;
 import static org.springframework.test.web.client.match.MockRestRequestMatchers.requestTo;
+import static org.springframework.test.web.client.response.MockRestResponseCreators.withException;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withServerError;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withStatus;
 import static org.springframework.test.web.client.response.MockRestResponseCreators.withSuccess;
@@ -202,6 +206,51 @@ class GitHubClientCallsTest {
     }
 
     @Test
+    void listsTheRunsNotCompletedOnABranchAndNullWhenGitHubFails() {
+        github.expect(requestTo(REPO + "/actions/runs?branch=dev&per_page=100")).andRespond(withSuccess("""
+                {"workflow_runs": [
+                  {"id": 1, "status": "completed", "conclusion": "success"},
+                  {"id": 2, "status": "in_progress"},
+                  {"id": 3, "status": "waiting"}]}""", MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/actions/runs?branch=main&per_page=100")).andRespond(withSuccess("{}", MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/actions/runs?branch=dev&per_page=100")).andRespond(withServerError());
+
+        List<WorkflowRunAPI> active = client.getActiveRuns("polemonLX", "auth", "dev", "t1");
+
+        assertEquals(List.of(2L, 3L), active.stream().map(WorkflowRunAPI::getId).toList());
+        assertTrue(client.getActiveRuns("polemonLX", "auth", "main", "t1").isEmpty());
+        assertNull(client.getActiveRuns("polemonLX", "auth", "dev", "t1"));
+        assertNull(client.getActiveRuns("polemonLX", "auth", "dev", null));
+        github.verify();
+    }
+
+    @Test
+    void mergesABranchKeepingGitHubsStatusAndReason() {
+        github.expect(requestTo(REPO + "/merges")).andExpect(method(HttpMethod.POST))
+                .andExpect(header("Authorization", "token t1"))
+                .andExpect(content().json("{\"base\": \"main\", \"head\": \"release\", \"commit_message\": \"Merge release into main\"}", true))
+                .andRespond(withStatus(HttpStatus.CREATED).body("{\"sha\": \"c1\"}").contentType(MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/merges")).andRespond(withStatus(HttpStatus.NO_CONTENT));
+        github.expect(requestTo(REPO + "/merges")).andRespond(withStatus(HttpStatus.CONFLICT)
+                .body("{\"message\": \"Merge conflict\"}").contentType(MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/merges")).andRespond(withStatus(HttpStatus.NOT_FOUND).body("{\"documentation_url\": \"x\"}"));
+        github.expect(requestTo(REPO + "/merges")).andRespond(withStatus(HttpStatus.UNPROCESSABLE_ENTITY).body("not json"));
+        github.expect(requestTo(REPO + "/merges")).andRespond(withException(new IOException("network down")));
+
+        assertEquals(new MergeAPI(201, null), merge());
+        assertEquals(new MergeAPI(204, null), merge());
+        assertEquals(new MergeAPI(409, "Merge conflict"), merge());
+        assertEquals(new MergeAPI(404, "Not Found"), merge());
+        assertEquals(new MergeAPI(422, "Unprocessable Entity"), merge());
+        MergeAPI down = merge();
+        assertEquals(0, down.status());
+        assertTrue(down.message().contains("network down"));
+        assertEquals(new MergeAPI(0, "No GitHub token"), client.merge("polemonLX", "auth", "main", "release", "m", ""));
+        assertEquals(new MergeAPI(0, "No GitHub token"), client.merge("polemonLX", "auth", "main", "release", "m", null));
+        github.verify();
+    }
+
+    @Test
     void nothingIsCalledWithoutAToken() {
         assertNull(client.getRateLimit(null));
         assertNull(client.getRateLimit(""));
@@ -209,6 +258,10 @@ class GitHubClientCallsTest {
         assertFalse(client.dispatchWorkflow("polemonLX", "auth", "release.yml", "main", ""));
         assertNull(new GitHubClient().getRateLimit(null));
         github.verify();
+    }
+
+    private MergeAPI merge() {
+        return client.merge("polemonLX", "auth", "main", "release", "Merge release into main", "t1");
     }
 
     private static String base64(String text) {

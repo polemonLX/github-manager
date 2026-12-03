@@ -90,6 +90,7 @@
                                     <span th:text="${stage.details}">pipeline: ci.yml</span>
                                     <span class="aw-parallel" th:if="${stage.parallel}">· with previous</span>
                                 </div>
+                                <div class="aw-stage-note" th:if="${stage.note != null}" th:text="${stage.note}">waiting for runs</div>
                                 <div class="aw-stage-error" th:if="${stage.error != null}" th:text="${stage.error}">reason</div>
                             </div>
                             <a class="aw-run-link" th:if="${stage.runUrl != null}" th:href="${stage.runUrl}"

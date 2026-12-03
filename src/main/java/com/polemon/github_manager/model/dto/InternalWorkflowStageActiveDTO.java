@@ -32,6 +32,9 @@ public class InternalWorkflowStageActiveDTO {
     /** For a pipeline stage, the URL of its run on GitHub once found; {@code null} otherwise. */
     private String runUrl;
 
+    /** What the stage is waiting for before it starts; {@code null} when it isn't waiting. */
+    private String note;
+
     /** Why the stage failed; {@code null} unless it did. */
     private String error;
 

@@ -11,8 +11,10 @@ import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.CommitOpera
 import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.RunMode;
 import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.StageTask;
 import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.VersionPart;
+import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.WaitMode;
 import com.polemon.github_manager.model.dto.RepositoryDTO;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
+import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.RateLimitAPI;
 import com.polemon.github_manager.model.dto.api.WorkflowRunAPI;
 import com.polemon.github_manager.model.entity.InternalWorkflowEntity;
@@ -30,6 +32,7 @@ import java.time.Instant;
 import java.time.ZoneId;
 import java.time.ZoneOffset;
 import java.util.ArrayList;
+import java.util.Arrays;
 import java.util.List;
 
 import static org.junit.jupiter.api.Assertions.*;
@@ -47,7 +50,7 @@ class WorkflowServiceTest {
     private static final String URL = "https://github.com/polemonLX/auth/actions/workflows/release.yml";
 
     private static final WorkflowService.Pacing PACING = new WorkflowService.Pacing(
-            Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofMinutes(2), 500, Duration.ofMinutes(5));
+            Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofMinutes(2), 500, Duration.ofMinutes(5), Duration.ofHours(1));
 
     private final WorkflowRepository workflowRepository = mock(WorkflowRepository.class);
     private final GitHubClient gitHubClient = mock(GitHubClient.class);
@@ -480,9 +483,288 @@ class WorkflowServiceTest {
     }
 
     @Test
+    void updateWorkflowRenamesTheWorkflowFoundByItsOriginalName() {
+        InternalWorkflowEntity release = stored("w1", "release");
+        when(workflowRepository.findByUser("u1")).thenReturn(List.of(release, stored("w2", "deploy")));
+        InternalWorkflowDTO renamed = workflow("release-2");
+        renamed.setOriginalName("release");
+
+        workflowService.updateWorkflow("u1", renamed);
+
+        assertEquals("release-2", release.getName());
+        verify(workflowRepository).update(release);
+    }
+
+    @Test
+    void updateWorkflowRefusesANameAnotherWorkflowUses() {
+        InternalWorkflowEntity release = stored("w1", "release");
+        when(workflowRepository.findByUser("u1")).thenReturn(List.of(release, stored("w2", "deploy")));
+        InternalWorkflowDTO renamed = workflow("deploy");
+        renamed.setOriginalName("release");
+
+        assertEquals("A workflow named 'deploy' already exists",
+                assertThrows(IllegalArgumentException.class, () -> workflowService.updateWorkflow("u1", renamed)).getMessage());
+        assertEquals("release", release.getName());
+        verify(workflowRepository, never()).update(any());
+    }
+
+    @Test
+    void updateWorkflowWithABlankOriginalNameOrAnUnknownOneKeepsToTheName() {
+        InternalWorkflowEntity release = stored("w1", "release");
+        when(workflowRepository.findByUser("u1")).thenReturn(List.of(release));
+        InternalWorkflowDTO blank = workflow("release");
+        blank.setOriginalName(" ");
+        InternalWorkflowDTO unknown = workflow("other");
+        unknown.setOriginalName("gone");
+
+        workflowService.updateWorkflow("u1", blank);
+        workflowService.updateWorkflow("u1", unknown);
+
+        assertEquals("release", release.getName());
+        verify(workflowRepository).update(release);
+    }
+
+    @Test
+    void updateWorkflowTurnsADuplicateIntoARefusalAndPropagatesOtherFailures() {
+        when(workflowRepository.findByUser("u1")).thenAnswer(call -> List.of(stored("w1", "release")));
+        InternalWorkflowDTO renamed = workflow("deploy");
+        renamed.setOriginalName("release");
+        doThrow(new PersistenceException(PersistenceException.Reason.DUPLICATE, "duplicate", null))
+                .doThrow(new PersistenceException("down"))
+                .when(workflowRepository).update(any());
+
+        assertThrows(IllegalArgumentException.class, () -> workflowService.updateWorkflow("u1", renamed));
+        assertThrows(PersistenceException.class, () -> workflowService.updateWorkflow("u1", renamed));
+    }
+
+    @Test
+    void updateWorkflowNeedsStages() {
+        assertThrows(IllegalArgumentException.class, () -> workflowService.updateWorkflow("u1", new InternalWorkflowDTO("release", null)));
+        assertThrows(IllegalArgumentException.class, () -> workflowService.updateWorkflow("u1", new InternalWorkflowDTO("release", List.of())));
+        verify(workflowRepository, never()).update(any());
+    }
+
+    @Test
+    void waitsMustBeFromFiveSecondsToAnHour() {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO tooShort = waiting(pipeline(), WaitMode.DELAY, 4);
+        InternalWorkflowStageDTO tooLong = waiting(pipeline(), WaitMode.UNTIL_IDLE, 3601);
+
+        assertEquals("A wait must be between 5 and 3600 seconds", assertThrows(IllegalArgumentException.class,
+                () -> workflowService.saveWorkflow("u1", new InternalWorkflowDTO("release", List.of(tooShort)))).getMessage());
+        assertThrows(IllegalArgumentException.class, () -> workflowService.updateWorkflow("u1", new InternalWorkflowDTO("release", List.of(tooLong))));
+        assertEquals("A wait must be between 5 and 3600 seconds", assertThrows(InvalidWorkflowException.class,
+                () -> workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(tooShort)))).getMessage());
+        verify(workflowRepository, never()).create(any());
+        verify(workflowRepository, never()).update(any());
+
+        workflowService.saveWorkflow("u1", new InternalWorkflowDTO("ok", List.of(
+                waiting(pipeline(), WaitMode.NONE, 1), waiting(pipeline(), WaitMode.DELAY, null),
+                waiting(pipeline(), WaitMode.DELAY, 5), waiting(pipeline(), WaitMode.UNTIL_IDLE, 3600), pipeline())));
+        verify(workflowRepository).create(any());
+    }
+
+    @Test
+    void theMergeAndWaitFieldsAreStoredAndReadBack() {
+        InternalWorkflowStageDTO merge = waiting(commit(CommitOperation.MERGE, null), WaitMode.UNTIL_IDLE, 45);
+        merge.setMergeBase("master");
+
+        workflowService.saveWorkflow("u1", new InternalWorkflowDTO("release", List.of(merge)));
+
+        ArgumentCaptor<InternalWorkflowEntity> created = ArgumentCaptor.forClass(InternalWorkflowEntity.class);
+        verify(workflowRepository).create(created.capture());
+        InternalWorkflowStageEntity stage = created.getValue().getStages().getFirst();
+        assertEquals("MERGE", stage.getCommitOperation());
+        assertEquals("master", stage.getMergeBase());
+        assertEquals("UNTIL_IDLE", stage.getWaitMode());
+        assertEquals(45, stage.getWaitSeconds());
+
+        when(workflowRepository.findByUser("u1")).thenReturn(List.of(created.getValue()));
+        InternalWorkflowStageDTO read = workflowService.getWorkflows("u1").getFirst().getStages().getFirst();
+        assertEquals(CommitOperation.MERGE, read.getCommitOperation());
+        assertEquals("master", read.getMergeBase());
+        assertEquals(WaitMode.UNTIL_IDLE, read.getWaitMode());
+        assertEquals(45, read.getWaitSeconds());
+    }
+
+    @Test
+    void aDelayWaitsBeforeTheStageStartsShowingItOnTheStage() throws InvalidWorkflowException {
+        InternalWorkflowStageDTO commit = waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.DELAY, 45);
+        List<String> seen = new ArrayList<>();
+        onSleep = () -> seen.add(only("u1", "single").getStages().getFirst().getStatus() + ": "
+                + only("u1", "single").getStages().getFirst().getNote());
+
+        InternalWorkflowActiveDTO run = runOne(commit);
+
+        assertEquals(List.of(Duration.ofSeconds(45)), sleeps);
+        assertEquals(List.of("running: Waiting 45 s before starting"), seen);
+        assertEquals("succeeded", run.getStatus());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("A"), any(), any(), anyString(), any(), anyString());
+    }
+
+    @Test
+    void noWaitAndADelayWithoutSecondsUseTheirDefaults() throws InvalidWorkflowException {
+        runOne(waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.NONE, 45));
+        assertTrue(sleeps.isEmpty());
+
+        runOne(waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.DELAY, null));
+        assertEquals(List.of(Duration.ofSeconds(30)), sleeps);
+    }
+
+    @Test
+    void untilIdleWaitsForTwoChecksInARowWithNoActiveRunOnTheBranch() throws InvalidWorkflowException {
+        InternalWorkflowStageDTO pipeline = waiting(pipeline(), WaitMode.UNTIL_IDLE, null);
+        pipeline.setTargetBranch("dev");
+        when(gitHubClient.getActiveRuns("polemonLX", "auth", "dev", "t1"))
+                .thenReturn(List.of(run(1, "in_progress", null)), null, List.of(), List.of(run(2, "queued", null)), List.of(), List.of());
+        when(gitHubClient.findDispatchedRun(anyString(), anyString(), anyString(), anyString(), any(), anyString()))
+                .thenReturn(run(7, "completed", "success"));
+        List<String> notes = new ArrayList<>();
+        onSleep = () -> notes.add(only("u1", "single").getStages().getFirst().getNote());
+
+        InternalWorkflowActiveDTO run = runOne(pipeline);
+
+        assertEquals("succeeded", run.getStatus());
+        assertEquals(Arrays.asList(
+                "Waiting 30 s before checking the runs on dev",
+                "Waiting for 1 run(s) on dev to finish",
+                "Couldn't check the runs on dev, trying again",
+                "No run active on dev, checking once more",
+                "Waiting for 1 run(s) on dev to finish",
+                "No run active on dev, checking once more",
+                null), notes);
+        assertEquals(Duration.ofSeconds(30), sleeps.getFirst());
+        assertEquals(7, sleeps.size());
+        verify(gitHubClient, times(6)).getActiveRuns("polemonLX", "auth", "dev", "t1");
+        verify(gitHubClient).findDispatchedRun("polemonLX", "auth", "release.yml", "dev", START.plusSeconds(180).minusSeconds(10), "t1");
+    }
+
+    @Test
+    void untilIdleChecksSlowlyWhenCallsRunLowUnlessItsOwnWaitIsLonger() throws InvalidWorkflowException {
+        when(gitHubClient.getRateLimit("t1")).thenReturn(new RateLimitAPI(100, 5000, START));
+        when(gitHubClient.getActiveRuns(anyString(), anyString(), anyString(), anyString())).thenReturn(List.of());
+
+        runOne(waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.UNTIL_IDLE, 30));
+        assertEquals(List.of(Duration.ofMinutes(2), Duration.ofMinutes(2)), sleeps);
+
+        sleeps.clear();
+        runOne(waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.UNTIL_IDLE, 300));
+        assertEquals(List.of(Duration.ofSeconds(300), Duration.ofSeconds(300)), sleeps);
+        verify(gitHubClient, times(4)).getActiveRuns("polemonLX", "auth", "main", "t1");
+    }
+
+    @Test
+    void untilIdleFailsTheStageAfterTheWaitTimeout() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO first = waiting(pipeline(), WaitMode.UNTIL_IDLE, 60);
+        InternalWorkflowStageDTO after = commit(CommitOperation.SET_FILE_CONTENT, "NEXT");
+        after.setRunMode(RunMode.AFTER_PREVIOUS_FINISHES);
+        when(gitHubClient.getActiveRuns(anyString(), anyString(), anyString(), anyString())).thenReturn(List.of(run(1, "queued", null)));
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(first, after)));
+        runQueued();
+
+        assertEquals(60, sleeps.size());
+        InternalWorkflowActiveDTO run = only("u1");
+        assertEquals("failed", run.getStatus());
+        assertEquals("Runs still active on main of polemonLX/auth after 60 min", run.getError());
+        assertEquals(List.of("failed", "waiting"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient, never()).dispatchWorkflow(anyString(), anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void stoppingWhileWaitingStopsTheRunBeforeTheStageStarts() throws InvalidWorkflowException {
+        onSleep = () -> workflowService.stopWorkflow("u1", "single");
+
+        InternalWorkflowActiveDTO run = runOne(waiting(pipeline(), WaitMode.UNTIL_IDLE, 30));
+
+        assertEquals("stopped", run.getStatus());
+        assertEquals("stopped", run.getStages().getFirst().getStatus());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient, never()).getActiveRuns(anyString(), anyString(), anyString(), anyString());
+        verify(gitHubClient, never()).dispatchWorkflow(anyString(), anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void aMergeMergesTheBranchIntoMainWithADefaultMessage() throws InvalidWorkflowException {
+        when(gitHubClient.merge(anyString(), anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(new MergeAPI(201, null));
+        InternalWorkflowStageDTO merge = commit(CommitOperation.MERGE, null);
+        merge.setTargetBranch("release");
+
+        InternalWorkflowActiveDTO run = runOne(merge);
+
+        assertEquals("succeeded", run.getStatus());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient).merge("polemonLX", "auth", "main", "release", "Merge release into main", "t1");
+        verify(gitHubClient, never()).getFileContent(anyString(), anyString(), anyString(), any(), anyString());
+    }
+
+    @Test
+    void aMergeTakesItsBaseAndMessageAndNothingToMergeIsASuccess() throws InvalidWorkflowException {
+        when(gitHubClient.merge(anyString(), anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(new MergeAPI(204, null));
+        InternalWorkflowStageDTO merge = commit(CommitOperation.MERGE, null);
+        merge.setTargetBranch("release");
+        merge.setMergeBase(" master ");
+        merge.setCommitMessage("Release 1.4.0");
+
+        InternalWorkflowActiveDTO run = runOne(merge);
+
+        assertEquals("succeeded", run.getStatus());
+        assertEquals("Nothing to merge: master already has release", run.getStages().getFirst().getNote());
+        verify(gitHubClient).merge("polemonLX", "auth", "master", "release", "Release 1.4.0", "t1");
+    }
+
+    @Test
+    void aMergeGitHubRefusesFailsTheStageWithTheReason() throws InvalidWorkflowException {
+        InternalWorkflowStageDTO merge = commit(CommitOperation.MERGE, null);
+        merge.setTargetBranch("release");
+        merge.setCommitMessage(" ");
+        when(gitHubClient.merge(anyString(), anyString(), anyString(), anyString(), anyString(), anyString()))
+                .thenReturn(new MergeAPI(409, "Merge conflict"), new MergeAPI(422, "Protected branch"), new MergeAPI(0, "No GitHub token"));
+
+        assertEquals("Merge conflict: release into main on polemonLX/auth", runOne(merge).getError());
+        assertEquals("Failed to merge release into main on polemonLX/auth: Protected branch", runOne(merge).getError());
+        assertEquals("Failed to merge release into main on polemonLX/auth: No GitHub token", runOne(merge).getError());
+    }
+
+    @Test
+    void aMergeNeedsABranchToMerge() throws InvalidWorkflowException {
+        InternalWorkflowStageDTO blank = commit(CommitOperation.MERGE, null);
+        blank.setTargetBranch(" ");
+
+        assertEquals("Merge stage has no branch to merge", runOne(commit(CommitOperation.MERGE, null)).getError());
+        assertEquals("Merge stage has no branch to merge", runOne(blank).getError());
+        verify(gitHubClient, never()).merge(anyString(), anyString(), anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void stageDetailsDescribeMergesAndWaits() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO merge = commit(CommitOperation.MERGE, null);
+        merge.setTargetBranch("release");
+        merge.setMergeBase("master");
+        InternalWorkflowStageDTO unchosen = commit(CommitOperation.MERGE, null);
+        InternalWorkflowStageDTO delay = waiting(pipeline(), WaitMode.DELAY, null);
+        delay.setTargetBranch("dev");
+        InternalWorkflowStageDTO idle = waiting(commit(CommitOperation.SET_FILE_CONTENT, "VERSION"), WaitMode.UNTIL_IDLE, 45);
+        InternalWorkflowStageDTO none = waiting(pipeline(), WaitMode.NONE, 45);
+        InternalWorkflowStageDTO onlyWait = waiting(new InternalWorkflowStageDTO(), WaitMode.DELAY, 10);
+        onlyWait.setCommitOperation(CommitOperation.MERGE);
+        onlyWait.setTargetBranch("dev");
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(merge, unchosen, delay, idle, none, onlyWait)));
+
+        assertEquals(List.of("merge release into master", "merge (no branch) into main", "pipeline: " + URL + " on dev · waits 30 s first",
+                        "set content of VERSION · waits until no runs on the branch (checks every 45 s)", "pipeline: " + URL, "on dev · waits 10 s first"),
+                only("u1").getStages().stream().map(InternalWorkflowStageActiveDTO::getDetails).toList());
+    }
+
+    @Test
     void theServiceRunsWorkflowsOnTheirOwnThreads() throws Exception {
         WorkflowService service = new WorkflowService(workflowRepository, gitHubClient, authService,
-                Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofMinutes(2), 500, Duration.ofMinutes(5));
+                Duration.ofSeconds(10), Duration.ofSeconds(30), Duration.ofMinutes(2), 500, Duration.ofMinutes(5), Duration.ofHours(1));
         storedFor("u1", "release");
 
         service.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(commit(CommitOperation.SET_FILE_CONTENT, "A"))));
@@ -557,6 +839,12 @@ class WorkflowServiceTest {
         stage.setTask(StageTask.COMMIT);
         stage.setCommitOperation(operation);
         stage.setCommitFilePath(file);
+        return stage;
+    }
+
+    private static InternalWorkflowStageDTO waiting(InternalWorkflowStageDTO stage, WaitMode mode, Integer seconds) {
+        stage.setWaitMode(mode);
+        stage.setWaitSeconds(seconds);
         return stage;
     }
 

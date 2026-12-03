@@ -77,6 +77,27 @@ public class InternalWorkflowStageActiveDomain {
     private VersionPart versionPart;
 
     /**
+     * For a merge commit, the branch the stage's branch is merged into; {@code null} means {@code main}.
+     */
+    private String mergeBase;
+
+    /**
+     * What the stage waits for before it starts; {@code null} means {@link WaitMode#NONE}.
+     */
+    private WaitMode waitMode;
+
+    /**
+     * For a wait, the delay, or the time between checks on GitHub, in seconds; {@code null} means 30.
+     */
+    private Integer waitSeconds;
+
+    /**
+     * What the stage is waiting for before it starts, shown on the dashboard;
+     * {@code null} when it isn't waiting.
+     */
+    private volatile String note;
+
+    /**
      * Instant this stage began executing.
      */
     private Instant startedAt;
@@ -135,7 +156,8 @@ public class InternalWorkflowStageActiveDomain {
          */
         WAITING,
         /**
-         * Started: a commit being made, or a pipeline running on GitHub.
+         * Started: waiting before it starts, a commit being made, or a
+         * pipeline running on GitHub.
          */
         RUNNING,
         /**
@@ -182,7 +204,29 @@ public class InternalWorkflowStageActiveDomain {
         /**
          * Overwrites a file with fixed content.
          */
-        SET_FILE_CONTENT
+        SET_FILE_CONTENT,
+        /**
+         * Merges the stage's branch into another branch, with a merge commit.
+         */
+        MERGE
+    }
+
+    /**
+     * What a stage waits for before it starts.
+     */
+    public enum WaitMode {
+        /**
+         * Starts right away.
+         */
+        NONE,
+        /**
+         * Waits a fixed number of seconds.
+         */
+        DELAY,
+        /**
+         * Waits until no Actions run is active on the stage's branch.
+         */
+        UNTIL_IDLE
     }
 
     /**

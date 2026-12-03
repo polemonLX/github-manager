@@ -7,12 +7,14 @@ import com.polemon.github_manager.model.dto.RepositoryDTO;
 import com.polemon.github_manager.service.RepositoryService;
 import com.polemon.github_manager.service.WorkflowService;
 import org.junit.jupiter.api.Test;
+import org.mockito.ArgumentCaptor;
 import org.springframework.http.MediaType;
 import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
 
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -74,7 +76,8 @@ class WorkflowsControllerTest {
                 .andExpect(model().attribute("stageTasks", InternalWorkflowStageDTO.StageTask.values()))
                 .andExpect(model().attribute("commitOperations", InternalWorkflowStageDTO.CommitOperation.values()))
                 .andExpect(model().attribute("runModes", InternalWorkflowStageDTO.RunMode.values()))
-                .andExpect(model().attribute("versionParts", InternalWorkflowStageDTO.VersionPart.values()));
+                .andExpect(model().attribute("versionParts", InternalWorkflowStageDTO.VersionPart.values()))
+                .andExpect(model().attribute("waitModes", InternalWorkflowStageDTO.WaitMode.values()));
 
         mvc.perform(get("/workflows").header("HX-Request", "true"))
                 .andExpect(view().name("pages/workflows :: content"));
@@ -89,6 +92,24 @@ class WorkflowsControllerTest {
 
         verify(workflowService).updateWorkflow(eq("u1"), any(InternalWorkflowDTO.class));
         verify(workflowService).deleteWorkflow("u1", "release");
+    }
+
+    @Test
+    void anUpdateCarriesTheOriginalNameAndARefusedRenameIsA400() throws Exception {
+        String rename = "{\"name\":\"release-2\",\"originalName\":\"release\",\"stages\":[{\"task\":\"COMMIT\"}]}";
+        ArgumentCaptor<InternalWorkflowDTO> updated = ArgumentCaptor.forClass(InternalWorkflowDTO.class);
+
+        mvc.perform(patch("/workflows/update").header("HX-Request", "true").contentType(MediaType.APPLICATION_JSON).content(rename))
+                .andExpect(view().name("pages/workflows :: content"));
+        verify(workflowService).updateWorkflow(eq("u1"), updated.capture());
+        assertEquals("release-2", updated.getValue().getName());
+        assertEquals("release", updated.getValue().getOriginalName());
+
+        doThrow(new IllegalArgumentException("A workflow named 'deploy' already exists"))
+                .when(workflowService).updateWorkflow(eq("u1"), any(InternalWorkflowDTO.class));
+        mvc.perform(patch("/workflows/update").contentType(MediaType.APPLICATION_JSON).content(rename))
+                .andExpect(status().isBadRequest())
+                .andExpect(jsonPath("$.error").value("A workflow named 'deploy' already exists"));
     }
 
     @Test

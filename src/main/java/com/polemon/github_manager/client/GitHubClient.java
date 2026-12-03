@@ -9,6 +9,7 @@ import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Component;
 import org.springframework.web.client.HttpClientErrorException;
+import org.springframework.web.client.HttpStatusCodeException;
 import org.springframework.web.client.RestClientException;
 import org.springframework.web.client.RestTemplate;
 import tools.jackson.databind.JsonNode;
@@ -141,6 +142,32 @@ public class GitHubClient {
 
             for (JsonNode node : root.path("workflow_runs"))
                 runs.add(mapRun(node));
+        }
+        return runs;
+    }
+
+    /**
+     * Fetches the workflow runs not completed yet (queued, in progress,
+     * waiting, requested or pending) on one branch of the given repository,
+     * among its {@value #PAGE_SIZE} latest runs. One API call.
+     *
+     * @param owner  The repository owner
+     * @param name   The repository name
+     * @param branch The branch
+     * @return The active runs, empty if there are none, or {@code null} on
+     * failure, so that a failed call is never taken for an idle branch
+     */
+    public List<WorkflowRunAPI> getActiveRuns(String owner, String name, String branch, String token) {
+        String path = String.format("/repos/%s/%s/actions/runs?branch=%s&per_page=%d", owner, name, branch, PAGE_SIZE);
+        JsonNode root = fetchJson(path, token);
+        if (root == null)
+            return null;
+
+        List<WorkflowRunAPI> runs = new ArrayList<>();
+        for (JsonNode node : root.path("workflow_runs")) {
+            WorkflowRunAPI run = mapRun(node);
+            if (!"completed".equals(run.getStatus()))
+                runs.add(run);
         }
         return runs;
     }
@@ -409,6 +436,46 @@ public class GitHubClient {
     }
 
     /**
+     * Merges one branch into another through the merges API, always with a
+     * merge commit. Unlike the other write calls, the answer keeps GitHub's
+     * status and reason, since "nothing to merge" is a success and a conflict
+     * or a protected branch must be told apart.
+     *
+     * @param owner   The repository owner
+     * @param name    The repository name
+     * @param base    The branch merged into
+     * @param head    The branch (or commit SHA) merged
+     * @param message The merge commit message
+     * @return GitHub's status, with its reason when the merge didn't happen
+     */
+    public MergeAPI merge(String owner, String name, String base, String head, String message, String token) {
+        String path = String.format("/repos/%s/%s/merges", owner, name);
+        if (token == null || token.isEmpty()) {
+            log.warn("Cannot call {} - no GitHub token available", path);
+            return new MergeAPI(0, "No GitHub token");
+        }
+
+        ObjectNode body = mapper.createObjectNode();
+        body.put("base", base);
+        body.put("head", head);
+        body.put("commit_message", message);
+
+        try {
+            HttpHeaders headers = buildHeaders(token);
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            ResponseEntity<String> response = restTemplate.exchange(API_BASE_URL + path, HttpMethod.POST,
+                    new HttpEntity<>(body.toString(), headers), String.class);
+            return new MergeAPI(response.getStatusCode().value(), null);
+        } catch (HttpStatusCodeException e) {
+            logFailure(path, e);
+            return new MergeAPI(e.getStatusCode().value(), messageOf(e));
+        } catch (RestClientException e) {
+            logFailure(path, e);
+            return new MergeAPI(0, e.getMessage());
+        }
+    }
+
+    /**
      * Maps a workflow run JSON node.
      *
      * @param node The run node from the GitHub API
@@ -522,6 +589,24 @@ public class GitHubClient {
      */
     private String textOrNull(JsonNode node) {
         return node.isMissingNode() || node.isNull() ? null : node.asString();
+    }
+
+    /**
+     * Reads GitHub's reason from a refused call: the {@code message} of its
+     * JSON body, or the HTTP status text when the body has none.
+     *
+     * @param e The refusal
+     * @return The reason
+     */
+    private String messageOf(HttpStatusCodeException e) {
+        try {
+            String message = textOrNull(mapper.readTree(e.getResponseBodyAsString()).path("message"));
+            if (message != null && !message.isBlank())
+                return message;
+        } catch (RuntimeException ignored) {
+            log.debug("GitHub's answer has no JSON body");
+        }
+        return e.getStatusText();
     }
 
     /**

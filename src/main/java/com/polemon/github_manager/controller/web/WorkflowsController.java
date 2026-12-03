@@ -78,8 +78,10 @@ public class WorkflowsController {
     }
 
     /**
-     * Replaces an existing internal workflow (matched by name) with the submitted
-     * version, then re-renders the workflows fragment.
+     * Replaces an existing internal workflow (matched by its original name when
+     * the update renames it, otherwise by name) with the submitted version, then
+     * re-renders the workflows fragment. An invalid workflow (no name, no stages,
+     * or a new name the user already uses) is answered by {@link #rejectInvalidWorkflow}.
      *
      * @param identity the caller, from auth's identity token
      * @param model           the model to populate for rendering
@@ -194,6 +196,7 @@ public class WorkflowsController {
         model.addAttribute("commitOperations", InternalWorkflowStageDTO.CommitOperation.values());
         model.addAttribute("runModes", InternalWorkflowStageDTO.RunMode.values());
         model.addAttribute("versionParts", InternalWorkflowStageDTO.VersionPart.values());
+        model.addAttribute("waitModes", InternalWorkflowStageDTO.WaitMode.values());
 
         if ("true".equals(hxRequest))
             return "pages/workflows :: content";

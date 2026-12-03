@@ -77,6 +77,21 @@ public class InternalWorkflowStageEntity {
     private String runMode;
 
     /**
+     * For a merge commit, the branch the stage's branch is merged into; {@code null} means {@code main}.
+     */
+    private String mergeBase;
+
+    /**
+     * What the stage waits for before it starts (a {@code WaitMode} name); {@code null} means no wait.
+     */
+    private String waitMode;
+
+    /**
+     * For a wait, the delay, or the time between checks on GitHub, in seconds; {@code null} means 30.
+     */
+    private Integer waitSeconds;
+
+    /**
      * Identifies the repository a stage acts on, by owner and name.
      */
     @Getter

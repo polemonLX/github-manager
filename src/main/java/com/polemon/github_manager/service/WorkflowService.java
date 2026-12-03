@@ -11,6 +11,7 @@ import com.polemon.github_manager.model.domain.InternalWorkflowStageActiveDomain
 import com.polemon.github_manager.model.domain.RepositoryDomain;
 import com.polemon.github_manager.model.dto.*;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
+import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.RateLimitAPI;
 import com.polemon.github_manager.model.dto.api.WorkflowRunAPI;
 import com.polemon.github_manager.model.entity.InternalWorkflowEntity;
@@ -76,6 +77,28 @@ public class WorkflowService {
     private static final Duration CLOCK_SKEW = Duration.ofSeconds(10);
 
     /**
+     * Seconds a stage waits, or between its checks on GitHub, when it doesn't say.
+     */
+    static final int DEFAULT_WAIT_SECONDS = 30;
+
+    /**
+     * Fewest seconds a stage may wait, or between its checks on GitHub.
+     */
+    static final int MIN_WAIT_SECONDS = 5;
+
+    /**
+     * Most seconds a stage may wait, or between its checks on GitHub.
+     */
+    static final int MAX_WAIT_SECONDS = 3600;
+
+    /**
+     * Checks in a row with no active run before a branch counts as idle: GitHub
+     * takes a few seconds to list the run a push creates, and a pipeline that
+     * commits starts another one.
+     */
+    private static final int IDLE_CHECKS = 2;
+
+    /**
      * Format of the run times shown on the dashboard.
      */
     private static final DateTimeFormatter TIME_FORMATTER =
@@ -129,9 +152,10 @@ public class WorkflowService {
                            @Value("${github-manager.workflow.poll-interval:30s}") Duration pollInterval,
                            @Value("${github-manager.workflow.slow-poll-interval:2m}") Duration slowPollInterval,
                            @Value("${github-manager.workflow.low-rate-limit:500}") int lowRateLimit,
-                           @Value("${github-manager.workflow.run-lookup-timeout:5m}") Duration runLookupTimeout) {
+                           @Value("${github-manager.workflow.run-lookup-timeout:5m}") Duration runLookupTimeout,
+                           @Value("${github-manager.workflow.wait-timeout:1h}") Duration waitTimeout) {
         this(workflowRepository, gitHubClient, authService,
-                new Pacing(firstCheck, pollInterval, slowPollInterval, lowRateLimit, runLookupTimeout),
+                new Pacing(firstCheck, pollInterval, slowPollInterval, lowRateLimit, runLookupTimeout, waitTimeout),
                 task -> Thread.ofVirtual().name("workflow").start(task), Thread::sleep, Clock.systemUTC());
     }
 
@@ -154,14 +178,13 @@ public class WorkflowService {
      *
      * @param userId              the user id
      * @param internalWorkflowDTO the workflow to save
-     * @throws IllegalArgumentException if the workflow name is missing or already used by the user, or it has no stages
+     * @throws IllegalArgumentException if the workflow name is missing or already used by the user, it has no
+     *                                  stages, or a stage's wait is out of bounds
      */
     public void saveWorkflow(String userId, InternalWorkflowDTO internalWorkflowDTO) {
         if (internalWorkflowDTO.getName() == null || internalWorkflowDTO.getName().trim().isEmpty())
             throw new IllegalArgumentException("Workflow name must not be empty");
-
-        if (internalWorkflowDTO.getStages() == null || internalWorkflowDTO.getStages().isEmpty())
-            throw new IllegalArgumentException("Workflow must have at least one stage");
+        checkStages(internalWorkflowDTO.getStages());
 
         InternalWorkflowEntity internalWorkflowEntity = convertDtoToEntity(internalWorkflowDTO);
         internalWorkflowEntity.setId(UUID.randomUUID().toString());
@@ -189,26 +212,46 @@ public class WorkflowService {
     }
 
     /**
-     * Replaces the stages of the user's stored workflow that shares the given
-     * workflow's name. If none matches, nothing is persisted.
+     * Replaces the name and stages of one of the user's stored workflows: the
+     * one named {@code originalName} when the update renames it, otherwise the
+     * one named like the given workflow. If none matches, nothing is
+     * persisted. A listed run of the workflow keeps its old name.
      *
      * @param userId          the user id
      * @param updatedWorkflow the workflow to persist in place of the existing one
-     * @throws IllegalArgumentException if the workflow is {@code null} or its name is missing
+     * @throws IllegalArgumentException if the workflow is {@code null}, its name is missing or already used by
+     *                                  another of the user's workflows, it has no stages, or a stage's wait is
+     *                                  out of bounds
      */
     public void updateWorkflow(String userId, InternalWorkflowDTO updatedWorkflow) {
         if (updatedWorkflow == null || updatedWorkflow.getName() == null || updatedWorkflow.getName().trim().isEmpty())
             throw new IllegalArgumentException("Workflow name must not be empty");
+        checkStages(updatedWorkflow.getStages());
 
-        Optional<InternalWorkflowEntity> stored = findByName(userId, updatedWorkflow.getName());
+        String name = updatedWorkflow.getName();
+        String originalName = updatedWorkflow.getOriginalName();
+        String currentName = originalName == null || originalName.trim().isEmpty() ? name : originalName;
+        Optional<InternalWorkflowEntity> stored = findByName(userId, currentName);
         if (stored.isEmpty()) {
-            log.debug("User {} has no workflow '{}' to update", userId, LogSafe.of(updatedWorkflow.getName()));
+            log.debug("User {} has no workflow '{}' to update", userId, LogSafe.of(currentName));
             return;
         }
+        if (!name.equals(currentName) && findByName(userId, name).isPresent())
+            throw new IllegalArgumentException("A workflow named '" + name + "' already exists");
 
+        stored.get().setName(name);
         stored.get().setStages(convertDtoToEntity(updatedWorkflow).getStages());
-        workflowRepository.update(stored.get());
-        log.debug("Updated workflow '{}' of user {}", LogSafe.of(updatedWorkflow.getName()), userId);
+        try {
+            workflowRepository.update(stored.get());
+        } catch (PersistenceException e) {
+            if (e.getReason() == PersistenceException.Reason.DUPLICATE)
+                throw new IllegalArgumentException("A workflow named '" + name + "' already exists");
+            throw e;
+        }
+        if (name.equals(currentName))
+            log.debug("Updated workflow '{}' of user {}", LogSafe.of(name), userId);
+        else
+            log.debug("Updated workflow '{}' of user {}, renamed to '{}'", LogSafe.of(currentName), userId, LogSafe.of(name));
     }
 
     /**
@@ -258,14 +301,17 @@ public class WorkflowService {
      *
      * @param userId   the user id
      * @param workflow the workflow name and its stages, as submitted by the start dialog
-     * @throws InvalidWorkflowException if the workflow is empty, the user has no workflow with the given name,
-     *                                  or that workflow is still running
+     * @throws InvalidWorkflowException if the workflow is empty, a stage's wait is out of bounds, the user has
+     *                                  no workflow with the given name, or that workflow is still running
      */
     public void startWorkflow(String userId, InternalWorkflowDTO workflow) throws InvalidWorkflowException {
         if (workflow == null || workflow.getName() == null || workflow.getName().trim().isEmpty())
             throw new InvalidWorkflowException("Workflow name must not be empty");
-        if (workflow.getStages() == null || workflow.getStages().isEmpty())
-            throw new InvalidWorkflowException("Workflow must have at least one stage");
+        try {
+            checkStages(workflow.getStages());
+        } catch (IllegalArgumentException e) {
+            throw new InvalidWorkflowException(e.getMessage());
+        }
 
         String workflowName = workflow.getName();
         if (findByName(userId, workflowName).isEmpty())
@@ -319,6 +365,26 @@ public class WorkflowService {
     }
 
     /**
+     * Checks that a workflow has stages and that each stage's wait, if it
+     * waits, is within {@value #MIN_WAIT_SECONDS} and {@value #MAX_WAIT_SECONDS}
+     * seconds.
+     *
+     * @param stages the workflow's stages
+     * @throws IllegalArgumentException if there are no stages or a wait is out of bounds
+     */
+    private void checkStages(List<InternalWorkflowStageDTO> stages) {
+        if (stages == null || stages.isEmpty())
+            throw new IllegalArgumentException("Workflow must have at least one stage");
+
+        for (InternalWorkflowStageDTO stage : stages) {
+            boolean waits = stage.getWaitMode() != null && stage.getWaitMode() != InternalWorkflowStageDTO.WaitMode.NONE;
+            Integer seconds = stage.getWaitSeconds();
+            if (waits && seconds != null && (seconds < MIN_WAIT_SECONDS || seconds > MAX_WAIT_SECONDS))
+                throw new IllegalArgumentException("A wait must be between " + MIN_WAIT_SECONDS + " and " + MAX_WAIT_SECONDS + " seconds");
+        }
+    }
+
+    /**
      * Finds one of a user's stored workflows by name.
      *
      * @param userId       the user id
@@ -345,7 +411,7 @@ public class WorkflowService {
      * Executes a commit stage: reads the target file, applies the stage's commit
      * operation to its content and commits the result back through the GitHub
      * contents API. Setting the content of a missing file creates it (a commit
-     * without a SHA).
+     * without a SHA). A merge goes through the merges API instead.
      *
      * @param stage the commit stage to execute
      * @param token the GitHub token to authenticate with
@@ -358,6 +424,10 @@ public class WorkflowService {
             throw new IllegalStateException("Commit stage has no repository");
         if (stage.getCommitOperation() == null)
             throw new IllegalStateException("Commit stage has no commit operation");
+        if (stage.getCommitOperation() == InternalWorkflowStageActiveDomain.CommitOperation.MERGE) {
+            executeMergeStage(stage, token);
+            return;
+        }
 
         String owner = repository.getOwner();
         String name = repository.getName();
@@ -395,6 +465,39 @@ public class WorkflowService {
         boolean committed = gitHubClient.updateFileContent(owner, name, filePath, branch, newContent, message, file == null ? null : file.sha(), token);
         if (!committed)
             throw new IllegalStateException("Failed to commit " + filePath + " to " + owner + "/" + name);
+    }
+
+    /**
+     * Executes a merge stage: merges the stage's branch into its base branch
+     * ({@value #DEFAULT_BRANCH} when it has none) with a merge commit. Nothing
+     * to merge is a success, noted on the stage.
+     *
+     * @param stage the merge stage, with its repository
+     * @param token the GitHub token to authenticate with
+     * @throws IllegalStateException if the stage has no branch to merge, or
+     *                               GitHub refuses the merge (a conflict, a
+     *                               protected branch, a missing branch)
+     */
+    private void executeMergeStage(InternalWorkflowStageActiveDomain stage, String token) {
+        String owner = stage.getRepository().getOwner();
+        String name = stage.getRepository().getName();
+        String head = stage.getTargetBranch();
+        if (head == null || head.trim().isEmpty())
+            throw new IllegalStateException("Merge stage has no branch to merge");
+        String base = mergeBaseOf(stage);
+
+        String message = stage.getCommitMessage();
+        if (message == null || message.trim().isEmpty())
+            message = "Merge " + head + " into " + base;
+
+        MergeAPI merge = gitHubClient.merge(owner, name, base, head, message, token);
+        switch (merge.status()) {
+            case 201 -> log.debug("Merged {} into {} on {}/{}", head, base, owner, name);
+            case 204 -> stage.setNote("Nothing to merge: " + base + " already has " + head);
+            case 409 -> throw new IllegalStateException("Merge conflict: " + head + " into " + base + " on " + owner + "/" + name);
+            default -> throw new IllegalStateException("Failed to merge " + head + " into " + base + " on " + owner + "/" + name
+                    + ": " + merge.message());
+        }
     }
 
     /**
@@ -464,12 +567,36 @@ public class WorkflowService {
      * @return the wait
      */
     private Duration nextCheckIn(String token) {
+        return lowOnCalls(token) ? pacing.slowInterval() : pacing.interval();
+    }
+
+    /**
+     * How long to wait before the next check of a stage waiting for its
+     * branch to be idle: the stage's own wait, or the slow interval when the
+     * user's API calls run low and it is longer.
+     *
+     * @param wait  the stage's wait between checks
+     * @param token the GitHub token the checks use
+     * @return the wait
+     */
+    private Duration nextIdleCheckIn(Duration wait, String token) {
+        return pacing.slowInterval().compareTo(wait) > 0 && lowOnCalls(token) ? pacing.slowInterval() : wait;
+    }
+
+    /**
+     * Tells whether the user's API calls run low. Reading the rate limit costs
+     * no call.
+     *
+     * @param token the GitHub token the checks use
+     * @return {@code true} when fewer than {@code low-rate-limit} calls are left
+     */
+    private boolean lowOnCalls(String token) {
         RateLimitAPI rateLimit = gitHubClient.getRateLimit(token);
         if (rateLimit != null && rateLimit.remaining() < pacing.lowRateLimit()) {
-            log.debug("{} GitHub API calls left, checking pipelines every {}", rateLimit.remaining(), pacing.slowInterval());
-            return pacing.slowInterval();
+            log.debug("{} GitHub API calls left, checking GitHub every {}", rateLimit.remaining(), pacing.slowInterval());
+            return true;
         }
-        return pacing.interval();
+        return false;
     }
 
     /**
@@ -521,6 +648,9 @@ public class WorkflowService {
             internalWorkflowStageActiveDomain.setVersionPart(stageEntity.getVersionPart() != null ? InternalWorkflowStageActiveDomain.VersionPart.valueOf(stageEntity.getVersionPart()) : null);
             internalWorkflowStageActiveDomain.setWorkflowUrl(stageEntity.getWorkflowUrl());
             internalWorkflowStageActiveDomain.setRunMode(stageEntity.getRunMode() != null ? InternalWorkflowStageActiveDomain.RunMode.valueOf(stageEntity.getRunMode()) : null);
+            internalWorkflowStageActiveDomain.setMergeBase(stageEntity.getMergeBase());
+            internalWorkflowStageActiveDomain.setWaitMode(stageEntity.getWaitMode() != null ? InternalWorkflowStageActiveDomain.WaitMode.valueOf(stageEntity.getWaitMode()) : null);
+            internalWorkflowStageActiveDomain.setWaitSeconds(stageEntity.getWaitSeconds());
             internalWorkflowStageActiveDomains.add(internalWorkflowStageActiveDomain);
         }
 
@@ -551,6 +681,9 @@ public class WorkflowService {
             internalWorkflowStageEntity.setVersionPart(stageDTO.getVersionPart() != null ? stageDTO.getVersionPart().name() : null);
             internalWorkflowStageEntity.setWorkflowUrl(stageDTO.getWorkflowUrl());
             internalWorkflowStageEntity.setRunMode(stageDTO.getRunMode() != null ? stageDTO.getRunMode().name() : null);
+            internalWorkflowStageEntity.setMergeBase(stageDTO.getMergeBase());
+            internalWorkflowStageEntity.setWaitMode(stageDTO.getWaitMode() != null ? stageDTO.getWaitMode().name() : null);
+            internalWorkflowStageEntity.setWaitSeconds(stageDTO.getWaitSeconds());
             stagesEntity.add(internalWorkflowStageEntity);
         }
 
@@ -581,6 +714,9 @@ public class WorkflowService {
             stageDTO.setVersionPart(stageEntity.getVersionPart() != null ? InternalWorkflowStageDTO.VersionPart.valueOf(stageEntity.getVersionPart()) : null);
             stageDTO.setWorkflowUrl(stageEntity.getWorkflowUrl());
             stageDTO.setRunMode(stageEntity.getRunMode() != null ? InternalWorkflowStageDTO.RunMode.valueOf(stageEntity.getRunMode()) : null);
+            stageDTO.setMergeBase(stageEntity.getMergeBase());
+            stageDTO.setWaitMode(stageEntity.getWaitMode() != null ? InternalWorkflowStageDTO.WaitMode.valueOf(stageEntity.getWaitMode()) : null);
+            stageDTO.setWaitSeconds(stageEntity.getWaitSeconds());
             stages.add(stageDTO);
         }
 
@@ -605,6 +741,7 @@ public class WorkflowService {
             internalWorkflowStageActiveDTO.setParallel(internalWorkflowStageActiveDomain.getIndex() > 0
                     && internalWorkflowStageActiveDomain.getRunMode() == InternalWorkflowStageActiveDomain.RunMode.WITH_PREVIOUS);
             internalWorkflowStageActiveDTO.setRunUrl(internalWorkflowStageActiveDomain.getRunUrl());
+            internalWorkflowStageActiveDTO.setNote(internalWorkflowStageActiveDomain.getNote());
             internalWorkflowStageActiveDTO.setError(internalWorkflowStageActiveDomain.getError());
             internalWorkflowStageActiveDTO.setStartedAt(internalWorkflowStageActiveDomain.getStartedAt());
             internalWorkflowStageActiveDTO.setExpectedDurationSeconds(internalWorkflowStageActiveDomain.getExpectedDurationSeconds());
@@ -655,15 +792,25 @@ public class WorkflowService {
                 details.append("replace /").append(stage.getCommitFindRegex()).append("/ in ").append(stage.getCommitFilePath());
             else if (commitOperation == InternalWorkflowStageActiveDomain.CommitOperation.SET_FILE_CONTENT)
                 details.append("set content of ").append(stage.getCommitFilePath());
+            else if (commitOperation == InternalWorkflowStageActiveDomain.CommitOperation.MERGE)
+                details.append("merge ").append(stage.getTargetBranch() == null ? "(no branch)" : stage.getTargetBranch())
+                        .append(" into ").append(mergeBaseOf(stage));
         } else if (stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.WORKFLOW) {
             details.append("pipeline: ").append(stage.getWorkflowUrl());
         }
 
-        if (stage.getTargetBranch() != null && !stage.getTargetBranch().isEmpty()) {
+        boolean merge = stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.COMMIT
+                && stage.getCommitOperation() == InternalWorkflowStageActiveDomain.CommitOperation.MERGE;
+        if (!merge && stage.getTargetBranch() != null && !stage.getTargetBranch().isEmpty()) {
             if (!details.isEmpty())
                 details.append(" ");
             details.append("on ").append(stage.getTargetBranch());
         }
+
+        if (stage.getWaitMode() == InternalWorkflowStageActiveDomain.WaitMode.DELAY)
+            details.append(" · waits ").append(waitOf(stage).toSeconds()).append(" s first");
+        else if (stage.getWaitMode() == InternalWorkflowStageActiveDomain.WaitMode.UNTIL_IDLE)
+            details.append(" · waits until no runs on the branch (checks every ").append(waitOf(stage).toSeconds()).append(" s)");
 
         return details.toString();
     }
@@ -678,6 +825,28 @@ public class WorkflowService {
         return stage.getTargetBranch() == null || stage.getTargetBranch().trim().isEmpty()
                 ? DEFAULT_BRANCH
                 : stage.getTargetBranch();
+    }
+
+    /**
+     * The branch a merge stage merges into.
+     *
+     * @param stage the merge stage
+     * @return its base branch, or {@value #DEFAULT_BRANCH} when it has none
+     */
+    private static String mergeBaseOf(InternalWorkflowStageActiveDomain stage) {
+        return stage.getMergeBase() == null || stage.getMergeBase().trim().isEmpty()
+                ? DEFAULT_BRANCH
+                : stage.getMergeBase().trim();
+    }
+
+    /**
+     * How long a stage waits, or between its checks on GitHub.
+     *
+     * @param stage the stage
+     * @return its wait, or {@value #DEFAULT_WAIT_SECONDS} seconds when it has none
+     */
+    private static Duration waitOf(InternalWorkflowStageActiveDomain stage) {
+        return Duration.ofSeconds(stage.getWaitSeconds() == null ? DEFAULT_WAIT_SECONDS : stage.getWaitSeconds());
     }
 
     /**
@@ -764,8 +933,11 @@ public class WorkflowService {
      * @param lowRateLimit     fewer API calls left than this means "low"
      * @param runLookupTimeout how long a dispatched run may take to show up
      *                         before the stage fails
+     * @param waitTimeout      how long a stage may wait for its branch to be
+     *                         idle before it fails
      */
-    record Pacing(Duration firstCheck, Duration interval, Duration slowInterval, int lowRateLimit, Duration runLookupTimeout) {
+    record Pacing(Duration firstCheck, Duration interval, Duration slowInterval, int lowRateLimit, Duration runLookupTimeout,
+                  Duration waitTimeout) {
     }
 
     /**
@@ -874,9 +1046,88 @@ public class WorkflowService {
             String token = authService.getGithubToken(userId);
             for (InternalWorkflowStageActiveDomain stage : group) {
                 checkStopped();
+                waitBefore(stage, token);
                 startStage(stage, token);
             }
             waitForPipelines(group, token);
+        }
+
+        /**
+         * Waits before a stage starts, as the stage asks: a fixed delay, or
+         * until no run is active on its branch. The stage shows as running
+         * meanwhile, with a note saying what it waits for.
+         *
+         * @param stage the stage about to start
+         * @param token the GitHub token to authenticate with
+         * @throws InterruptedException  if the workflow is stopped
+         * @throws IllegalStateException if the branch isn't idle within the
+         *                               wait timeout (the stage is marked failed)
+         */
+        private void waitBefore(InternalWorkflowStageActiveDomain stage, String token) throws InterruptedException {
+            InternalWorkflowStageActiveDomain.WaitMode mode = stage.getWaitMode();
+            if (mode == null || mode == InternalWorkflowStageActiveDomain.WaitMode.NONE)
+                return;
+
+            Duration wait = waitOf(stage);
+            stage.setStatus(StageStatus.RUNNING);
+            try {
+                if (mode == InternalWorkflowStageActiveDomain.WaitMode.DELAY) {
+                    stage.setNote("Waiting " + wait.toSeconds() + " s before starting");
+                    sleeper.sleep(wait);
+                } else {
+                    waitUntilIdle(stage, wait, token);
+                }
+            } catch (RuntimeException e) {
+                stage.finish(StageStatus.FAILED, e.getMessage(), clock.instant());
+                throw e;
+            } finally {
+                stage.setNote(null);
+            }
+        }
+
+        /**
+         * Waits until no run is active on the stage's branch ({@code main}
+         * when it has none): checks every {@code wait}, and returns once
+         * {@code IDLE_CHECKS} checks in a row found none. A check GitHub
+         * doesn't answer doesn't count as idle.
+         *
+         * @param stage the stage about to start
+         * @param wait  the time between checks
+         * @param token the GitHub token to authenticate with
+         * @throws InterruptedException  if the workflow is stopped
+         * @throws IllegalStateException if the branch isn't idle within the wait timeout
+         */
+        private void waitUntilIdle(InternalWorkflowStageActiveDomain stage, Duration wait, String token) throws InterruptedException {
+            String owner = stage.getRepository().getOwner();
+            String name = stage.getRepository().getName();
+            String branch = refOf(stage);
+            Instant deadline = clock.instant().plus(pacing.waitTimeout());
+
+            stage.setNote("Waiting " + wait.toSeconds() + " s before checking the runs on " + branch);
+            int idleChecks = 0;
+            while (true) {
+                sleeper.sleep(nextIdleCheckIn(wait, token));
+                checkStopped();
+
+                List<WorkflowRunAPI> active = gitHubClient.getActiveRuns(owner, name, branch, token);
+                if (active == null) {
+                    idleChecks = 0;
+                    stage.setNote("Couldn't check the runs on " + branch + ", trying again");
+                } else if (active.isEmpty()) {
+                    if (++idleChecks >= IDLE_CHECKS) {
+                        log.debug("Branch {} of {}/{} is idle", branch, owner, name);
+                        return;
+                    }
+                    stage.setNote("No run active on " + branch + ", checking once more");
+                } else {
+                    idleChecks = 0;
+                    stage.setNote("Waiting for " + active.size() + " run(s) on " + branch + " to finish");
+                }
+
+                if (!clock.instant().isBefore(deadline))
+                    throw new IllegalStateException("Runs still active on " + branch + " of " + owner + "/" + name
+                            + " after " + pacing.waitTimeout().toMinutes() + " min");
+            }
         }
 
         /**

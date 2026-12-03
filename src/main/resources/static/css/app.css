@@ -931,6 +931,11 @@ body {
     color: #cf222e;
 }
 
+.aw-stage-note {
+    font-size: 0.8rem;
+    color: #9a6700;
+}
+
 .aw-run-link {
     font-size: 0.8rem;
     color: #0969da;
@@ -1472,6 +1477,13 @@ a.lk-li-link:hover .lk-li-name {
     font-size: 0.85rem;
     font-weight: 500;
     color: #57606a;
+}
+
+.wf-wait-seconds {
+    flex-direction: column;
+    gap: 6px;
+    margin-top: 6px;
+    max-width: 320px;
 }
 
 .wf-row {

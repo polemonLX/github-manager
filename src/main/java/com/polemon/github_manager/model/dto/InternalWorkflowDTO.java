@@ -27,4 +27,15 @@ public class InternalWorkflowDTO {
      */
     private List<InternalWorkflowStageDTO> stages = new LinkedList<>();
 
+    /**
+     * On an update, the name the workflow had before it, when the update renames it;
+     * {@code null} otherwise.
+     */
+    private String originalName;
+
+    public InternalWorkflowDTO(String name, List<InternalWorkflowStageDTO> stages) {
+        this.name = name;
+        this.stages = stages;
+    }
+
 }
