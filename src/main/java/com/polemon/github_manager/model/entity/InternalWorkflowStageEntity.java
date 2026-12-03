@@ -5,8 +5,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.*;
 
 /**
- * A single stage of an {@link InternalWorkflowEntity}. A stage either commits a change
- * to a repository or triggers one of its GitHub Actions pipelines. Task-specific
+ * A single stage of an {@link InternalWorkflowEntity}. A stage commits a change to a
+ * repository, triggers one of its GitHub Actions pipelines, or creates a branch. Task-specific
  * fields are only populated for the relevant task; unused fields are
  * omitted from the persisted JSON.
  */
@@ -80,6 +80,11 @@ public class InternalWorkflowStageEntity {
      * For a merge commit, the branch the stage's branch is merged into; {@code null} means {@code main}.
      */
     private String mergeBase;
+
+    /**
+     * For a branch task, the branch the new branch starts from; {@code null} means {@code main}.
+     */
+    private String sourceBranch;
 
     /**
      * What the stage waits for before it starts (a {@code WaitMode} name); {@code null} means no wait.

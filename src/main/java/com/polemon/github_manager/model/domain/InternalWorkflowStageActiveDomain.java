@@ -82,6 +82,11 @@ public class InternalWorkflowStageActiveDomain {
     private String mergeBase;
 
     /**
+     * For a branch task, the branch the new branch starts from; {@code null} means {@code main}.
+     */
+    private String sourceBranch;
+
+    /**
      * What the stage waits for before it starts; {@code null} means {@link WaitMode#NONE}.
      */
     private WaitMode waitMode;
@@ -186,7 +191,11 @@ public class InternalWorkflowStageActiveDomain {
         /**
          * Triggers a GitHub Actions pipeline.
          */
-        WORKFLOW
+        WORKFLOW,
+        /**
+         * Creates a branch from another branch.
+         */
+        BRANCH
     }
 
     /**

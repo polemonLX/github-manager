@@ -476,6 +476,49 @@ public class GitHubClient {
     }
 
     /**
+     * Creates a branch at the latest commit of another branch, through the git
+     * references API: reads where the branch to start from points, then
+     * creates the new reference there. Like {@link #merge}, the answer keeps
+     * GitHub's status and reason, since a branch that already exists must be
+     * told apart from a refusal.
+     *
+     * @param owner  The repository owner
+     * @param name   The repository name
+     * @param branch The branch to create
+     * @param from   The branch it starts from
+     * @return GitHub's status, with its reason when the branch wasn't created
+     */
+    public CreateBranchAPI createBranch(String owner, String name, String branch, String from, String token) {
+        String path = String.format("/repos/%s/%s/git/refs", owner, name);
+        if (token == null || token.isEmpty()) {
+            log.warn("Cannot call {} - no GitHub token available", path);
+            return new CreateBranchAPI(0, "No GitHub token");
+        }
+
+        String sourcePath = String.format("/repos/%s/%s/git/ref/heads/%s", owner, name, from);
+        try {
+            HttpHeaders headers = buildHeaders(token);
+            ResponseEntity<String> source = restTemplate.exchange(API_BASE_URL + sourcePath, HttpMethod.GET,
+                    new HttpEntity<>(headers), String.class);
+            String sha = mapper.readTree(source.getBody()).path("object").path("sha").asString();
+
+            ObjectNode body = mapper.createObjectNode();
+            body.put("ref", "refs/heads/" + branch);
+            body.put("sha", sha);
+            headers.setContentType(MediaType.APPLICATION_JSON);
+            ResponseEntity<String> response = restTemplate.exchange(API_BASE_URL + path, HttpMethod.POST,
+                    new HttpEntity<>(body.toString(), headers), String.class);
+            return new CreateBranchAPI(response.getStatusCode().value(), null);
+        } catch (HttpStatusCodeException e) {
+            logFailure(path, e);
+            return new CreateBranchAPI(e.getStatusCode().value(), messageOf(e));
+        } catch (RestClientException e) {
+            logFailure(path, e);
+            return new CreateBranchAPI(0, e.getMessage());
+        }
+    }
+
+    /**
      * Maps a workflow run JSON node.
      *
      * @param node The run node from the GitHub API

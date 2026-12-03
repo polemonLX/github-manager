@@ -1,6 +1,7 @@
 package com.polemon.github_manager.client;
 
 import com.polemon.github_manager.model.dto.api.BranchAPI;
+import com.polemon.github_manager.model.dto.api.CreateBranchAPI;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
 import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.PackageAPI;
@@ -258,6 +259,36 @@ class GitHubClientCallsTest {
         assertFalse(client.dispatchWorkflow("polemonLX", "auth", "release.yml", "main", ""));
         assertNull(new GitHubClient().getRateLimit(null));
         github.verify();
+    }
+
+    @Test
+    void createsABranchAtTheSourceBranchKeepingGitHubsStatusAndReason() {
+        github.expect(requestTo(REPO + "/git/ref/heads/main")).andExpect(method(HttpMethod.GET))
+                .andExpect(header("Authorization", "token t1"))
+                .andRespond(withSuccess("{\"ref\": \"refs/heads/main\", \"object\": {\"sha\": \"c1\"}}", MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/git/refs")).andExpect(method(HttpMethod.POST))
+                .andExpect(content().json("{\"ref\": \"refs/heads/release/1.4\", \"sha\": \"c1\"}", true))
+                .andRespond(withStatus(HttpStatus.CREATED).body("{}").contentType(MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/git/ref/heads/main")).andRespond(withSuccess("{\"object\": {\"sha\": \"c1\"}}", MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/git/refs")).andRespond(withStatus(HttpStatus.UNPROCESSABLE_ENTITY)
+                .body("{\"message\": \"Reference already exists\"}").contentType(MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/git/ref/heads/main")).andRespond(withStatus(HttpStatus.NOT_FOUND)
+                .body("{\"message\": \"Not Found\"}").contentType(MediaType.APPLICATION_JSON));
+        github.expect(requestTo(REPO + "/git/ref/heads/main")).andRespond(withException(new IOException("network down")));
+
+        assertEquals(new CreateBranchAPI(201, null), createBranch());
+        assertEquals(new CreateBranchAPI(422, "Reference already exists"), createBranch());
+        assertEquals(new CreateBranchAPI(404, "Not Found"), createBranch());
+        CreateBranchAPI down = createBranch();
+        assertEquals(0, down.status());
+        assertTrue(down.message().contains("network down"));
+        assertEquals(new CreateBranchAPI(0, "No GitHub token"), client.createBranch("polemonLX", "auth", "release/1.4", "main", ""));
+        assertEquals(new CreateBranchAPI(0, "No GitHub token"), client.createBranch("polemonLX", "auth", "release/1.4", "main", null));
+        github.verify();
+    }
+
+    private CreateBranchAPI createBranch() {
+        return client.createBranch("polemonLX", "auth", "release/1.4", "main", "t1");
     }
 
     private MergeAPI merge() {

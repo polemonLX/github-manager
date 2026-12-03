@@ -4,8 +4,8 @@ import com.fasterxml.jackson.annotation.JsonInclude;
 import lombok.*;
 
 /**
- * A single stage of an {@link InternalWorkflowDTO}. A stage either commits a change
- * to a repository or triggers one of its GitHub Actions pipelines. Task-specific
+ * A single stage of an {@link InternalWorkflowDTO}. A stage commits a change to a
+ * repository, triggers one of its GitHub Actions pipelines, or creates a branch. Task-specific
  * fields are only populated for the relevant {@link StageTask}; unused fields are
  * omitted from the persisted JSON.
  */
@@ -80,6 +80,11 @@ public class InternalWorkflowStageDTO {
     private String mergeBase;
 
     /**
+     * For a branch task, the branch the new branch starts from; {@code null} means {@code main}.
+     */
+    private String sourceBranch;
+
+    /**
      * What the stage waits for before it starts; {@code null} means {@link WaitMode#NONE}.
      */
     private WaitMode waitMode;
@@ -97,7 +102,9 @@ public class InternalWorkflowStageDTO {
         /** Commits a file change to a repository. */
         COMMIT("Commit"),
         /** Triggers a GitHub Actions pipeline. */
-        WORKFLOW("Pipeline");
+        WORKFLOW("Pipeline"),
+        /** Creates a branch from another branch. */
+        BRANCH("Branch");
 
         /**
          * Human-readable label shown in the UI.

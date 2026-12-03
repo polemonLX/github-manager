@@ -13,6 +13,7 @@ import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.StageTask;
 import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.VersionPart;
 import com.polemon.github_manager.model.dto.InternalWorkflowStageDTO.WaitMode;
 import com.polemon.github_manager.model.dto.RepositoryDTO;
+import com.polemon.github_manager.model.dto.api.CreateBranchAPI;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
 import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.RateLimitAPI;
@@ -588,6 +589,96 @@ class WorkflowServiceTest {
     }
 
     @Test
+    void theBranchTaskAndItsSourceBranchAreStoredAndReadBack() {
+        workflowService.saveWorkflow("u1", new InternalWorkflowDTO("release", List.of(branch("release/1.4", "dev"))));
+
+        ArgumentCaptor<InternalWorkflowEntity> created = ArgumentCaptor.forClass(InternalWorkflowEntity.class);
+        verify(workflowRepository).create(created.capture());
+        InternalWorkflowStageEntity stage = created.getValue().getStages().getFirst();
+        assertEquals("BRANCH", stage.getTask());
+        assertEquals("release/1.4", stage.getTargetBranch());
+        assertEquals("dev", stage.getSourceBranch());
+
+        when(workflowRepository.findByUser("u1")).thenReturn(List.of(created.getValue()));
+        InternalWorkflowStageDTO read = workflowService.getWorkflows("u1").getFirst().getStages().getFirst();
+        assertEquals(StageTask.BRANCH, read.getTask());
+        assertEquals("dev", read.getSourceBranch());
+    }
+
+    @Test
+    void aBranchStageCreatesTheBranchFromMainOrItsSourceBranch() throws InvalidWorkflowException {
+        when(gitHubClient.createBranch(anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(new CreateBranchAPI(201, null));
+
+        InternalWorkflowActiveDTO run = runOne(branch(" release/1.4 ", null));
+        runOne(branch("hotfix", " dev "));
+        runOne(branch("hotfix", " "));
+
+        assertEquals("succeeded", run.getStatus());
+        assertEquals("succeeded", run.getStages().getFirst().getStatus());
+        assertNull(run.getStages().getFirst().getNote());
+        verify(gitHubClient).createBranch("polemonLX", "auth", "release/1.4", "main", "t1");
+        verify(gitHubClient).createBranch("polemonLX", "auth", "hotfix", "dev", "t1");
+        verify(gitHubClient).createBranch("polemonLX", "auth", "hotfix", "main", "t1");
+    }
+
+    @Test
+    void aBranchThatAlreadyExistsIsASuccessAndOtherRefusalsFailTheStage() throws InvalidWorkflowException {
+        when(gitHubClient.createBranch(anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(
+                new CreateBranchAPI(422, "Reference already exists"), new CreateBranchAPI(422, "a b is not a valid ref name"),
+                new CreateBranchAPI(404, "Not Found"), new CreateBranchAPI(422, null));
+        InternalWorkflowStageDTO release = branch("release", null);
+
+        InternalWorkflowActiveDTO exists = runOne(release);
+        assertEquals("succeeded", exists.getStatus());
+        assertEquals("Branch release already exists, left as it is", exists.getStages().getFirst().getNote());
+
+        assertEquals("Failed to create branch release from main on polemonLX/auth: a b is not a valid ref name", runOne(release).getError());
+        assertEquals("Failed to create branch release from main on polemonLX/auth: Not Found", runOne(release).getError());
+        InternalWorkflowActiveDTO noReason = runOne(release);
+        assertEquals("failed", noReason.getStages().getFirst().getStatus());
+        assertEquals("Failed to create branch release from main on polemonLX/auth: null", noReason.getError());
+    }
+
+    @Test
+    void aBranchStageNeedsARepositoryAndABranchToCreate() throws InvalidWorkflowException {
+        InternalWorkflowStageDTO noRepository = branch("release", null);
+        noRepository.setRepository(null);
+
+        assertEquals("Branch stage has no branch to create", runOne(branch(null, null)).getError());
+        assertEquals("Branch stage has no branch to create", runOne(branch(" ", null)).getError());
+        assertEquals("Branch stage has no repository", runOne(noRepository).getError());
+        verify(gitHubClient, never()).createBranch(anyString(), anyString(), anyString(), anyString(), anyString());
+    }
+
+    @Test
+    void aBranchStageWaitingUntilIdleWatchesTheBranchItStartsFrom() throws InvalidWorkflowException {
+        when(gitHubClient.createBranch(anyString(), anyString(), anyString(), anyString(), anyString())).thenReturn(new CreateBranchAPI(201, null));
+        when(gitHubClient.getActiveRuns(anyString(), anyString(), anyString(), anyString())).thenReturn(List.of());
+        List<String> notes = new ArrayList<>();
+        onSleep = () -> notes.add(only("u1", "single").getStages().getFirst().getNote());
+
+        InternalWorkflowActiveDTO run = runOne(waiting(branch("release/1.4", "dev"), WaitMode.UNTIL_IDLE, 30));
+
+        assertEquals("succeeded", run.getStatus());
+        assertEquals("Waiting 30 s before checking the runs on dev", notes.getFirst());
+        verify(gitHubClient, times(2)).getActiveRuns("polemonLX", "auth", "dev", "t1");
+        verify(gitHubClient, never()).getActiveRuns(anyString(), anyString(), eq("release/1.4"), anyString());
+    }
+
+    @Test
+    void stageDetailsDescribeBranchStages() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(
+                branch("release/1.4", "dev"), waiting(branch(null, null), WaitMode.DELAY, 10))));
+
+        List<InternalWorkflowStageActiveDTO> stages = only("u1").getStages();
+        assertEquals(List.of("polemonLX/auth - Branch", "polemonLX/auth - Branch"), stages.stream().map(InternalWorkflowStageActiveDTO::getTitle).toList());
+        assertEquals(List.of("create branch release/1.4 from dev", "create branch (no branch) from main · waits 10 s first"),
+                stages.stream().map(InternalWorkflowStageActiveDTO::getDetails).toList());
+    }
+
+    @Test
     void aDelayWaitsBeforeTheStageStartsShowingItOnTheStage() throws InvalidWorkflowException {
         InternalWorkflowStageDTO commit = waiting(commit(CommitOperation.SET_FILE_CONTENT, "A"), WaitMode.DELAY, 45);
         List<String> seen = new ArrayList<>();
@@ -921,6 +1012,15 @@ class WorkflowServiceTest {
         stage.setTask(StageTask.COMMIT);
         stage.setCommitOperation(operation);
         stage.setCommitFilePath(file);
+        return stage;
+    }
+
+    private static InternalWorkflowStageDTO branch(String target, String source) {
+        InternalWorkflowStageDTO stage = new InternalWorkflowStageDTO();
+        stage.setRepository(new RepositoryDTO("polemonLX", "auth"));
+        stage.setTask(StageTask.BRANCH);
+        stage.setTargetBranch(target);
+        stage.setSourceBranch(source);
         return stage;
     }
 

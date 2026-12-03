@@ -75,10 +75,19 @@
                     </div>
                 </div>
 
-                <!-- Target branch: applies to both Commit and Pipeline tasks -->
+                <!-- Target branch: applies to every task; for a branch task, the branch to create -->
                 <div class="wf-field" id="wfBranchField" style="display: none;">
-                    <label for="wfTargetBranch">Target branch (optional)</label>
+                    <label for="wfTargetBranch" id="wfTargetBranchLabel">Target branch (optional)</label>
                     <input type="text" class="form-control" id="wfTargetBranch" placeholder="decided when the workflow runs">
+                </div>
+
+                <!-- Branch task: the branch the new one starts from -->
+                <div class="wf-task-fields" id="wfNewBranchFields" style="display: none;">
+                    <div class="wf-field">
+                        <label for="wfSourceBranch">From branch</label>
+                        <input type="text" class="form-control" id="wfSourceBranch" placeholder="main">
+                        <div class="wf-start-hint">The new branch starts at the latest commit of this branch. If it already exists, it is left as it is.</div>
+                    </div>
                 </div>
 
                 <!-- Commit task -->
@@ -245,12 +254,13 @@
                              data-workflow-url=${stage.workflowUrl},
                              data-run-mode=${stage.runMode != null ? stage.runMode.name() : null},
                              data-merge-base=${stage.mergeBase},
+                             data-source-branch=${stage.sourceBranch},
                              data-wait-mode=${stage.waitMode != null ? stage.waitMode.name() : null},
                              data-wait-seconds=${stage.waitSeconds}">
                     <span class="wf-stage-index" th:text="${iter.index + 1}"></span>
                     <div class="workflow-card-stage-text">
                         <div class="wf-stage-title"
-                             th:text="${stage.repository.owner + '/' + stage.repository.name} + ' — ' + (${stage.task.name() == 'COMMIT'} ? 'Commit' : 'Pipeline')"></div>
+                             th:text="${stage.repository.owner + '/' + stage.repository.name} + ' — ' + ${stage.task.label}"></div>
                         <div class="wf-stage-detail">
                             <th:block th:if="${stage.task.name() == 'COMMIT'}">
                                 <span th:if="${stage.commitOperation != null and stage.commitOperation.name() == 'BUMP_MAVEN_VERSION'}"
@@ -262,10 +272,13 @@
                                 <span th:if="${stage.commitOperation != null and stage.commitOperation.name() == 'MERGE'}"
                                       th:text="'merge ' + ${stage.targetBranch ?: 'the branch chosen at start'} + ' into ' + ${stage.mergeBase ?: 'main'}"></span>
                             </th:block>
-                            <th:block th:unless="${stage.task.name() == 'COMMIT'}">
+                            <th:block th:if="${stage.task.name() == 'WORKFLOW'}">
                                 <span th:text="'pipeline: ' + ${stage.workflowUrl}"></span>
                             </th:block>
-                            <span th:if="${stage.targetBranch != null and !stage.targetBranch.isEmpty()
+                            <th:block th:if="${stage.task.name() == 'BRANCH'}">
+                                <span th:text="'create branch ' + ${stage.targetBranch ?: 'chosen at start'} + ' from ' + ${stage.sourceBranch ?: 'main'}"></span>
+                            </th:block>
+                            <span th:if="${stage.targetBranch != null and !stage.targetBranch.isEmpty() and stage.task.name() != 'BRANCH'
                                            and (stage.commitOperation == null or stage.commitOperation.name() != 'MERGE')}"
                                   th:text="' on ' + ${stage.targetBranch}"></span>
                             <span th:if="${stage.waitMode != null and stage.waitMode.name() == 'DELAY'}"

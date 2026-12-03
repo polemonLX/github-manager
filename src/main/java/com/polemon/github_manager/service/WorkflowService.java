@@ -10,6 +10,7 @@ import com.polemon.github_manager.model.domain.InternalWorkflowStageActiveDomain
 import com.polemon.github_manager.model.domain.InternalWorkflowStageActiveDomain.StageStatus;
 import com.polemon.github_manager.model.domain.RepositoryDomain;
 import com.polemon.github_manager.model.dto.*;
+import com.polemon.github_manager.model.dto.api.CreateBranchAPI;
 import com.polemon.github_manager.model.dto.api.FileContentAPI;
 import com.polemon.github_manager.model.dto.api.MergeAPI;
 import com.polemon.github_manager.model.dto.api.RateLimitAPI;
@@ -501,6 +502,40 @@ public class WorkflowService {
     }
 
     /**
+     * Executes a branch stage: creates the stage's branch at the latest commit
+     * of its source branch ({@value #DEFAULT_BRANCH} when it has none). A
+     * branch that already exists is a success, left as it is and noted on the
+     * stage, so a workflow can run again.
+     *
+     * @param stage the branch stage
+     * @param token the GitHub token to authenticate with
+     * @throws IllegalStateException if the stage has no repository or no branch
+     *                               to create, or GitHub refuses it (a source
+     *                               branch that doesn't exist, an invalid name)
+     */
+    private void executeBranchStage(InternalWorkflowStageActiveDomain stage, String token) {
+        RepositoryDomain repository = stage.getRepository();
+        if (repository == null)
+            throw new IllegalStateException("Branch stage has no repository");
+        String branch = stage.getTargetBranch();
+        if (branch == null || branch.trim().isEmpty())
+            throw new IllegalStateException("Branch stage has no branch to create");
+        branch = branch.trim();
+        String from = sourceBranchOf(stage);
+        String owner = repository.getOwner();
+        String name = repository.getName();
+
+        CreateBranchAPI created = gitHubClient.createBranch(owner, name, branch, from, token);
+        if (created.status() == 201)
+            log.debug("Created branch {} from {} on {}/{}", branch, from, owner, name);
+        else if (created.status() == 422 && created.message() != null && created.message().contains("already exists"))
+            stage.setNote("Branch " + branch + " already exists, left as it is");
+        else
+            throw new IllegalStateException("Failed to create branch " + branch + " from " + from + " on " + owner + "/" + name
+                    + ": " + created.message());
+    }
+
+    /**
      * Executes a pipeline stage by dispatching a {@code workflow_dispatch} event
      * for the stage's workflow file on its target branch.
      *
@@ -649,6 +684,7 @@ public class WorkflowService {
             internalWorkflowStageActiveDomain.setWorkflowUrl(stageEntity.getWorkflowUrl());
             internalWorkflowStageActiveDomain.setRunMode(stageEntity.getRunMode() != null ? InternalWorkflowStageActiveDomain.RunMode.valueOf(stageEntity.getRunMode()) : null);
             internalWorkflowStageActiveDomain.setMergeBase(stageEntity.getMergeBase());
+            internalWorkflowStageActiveDomain.setSourceBranch(stageEntity.getSourceBranch());
             internalWorkflowStageActiveDomain.setWaitMode(stageEntity.getWaitMode() != null ? InternalWorkflowStageActiveDomain.WaitMode.valueOf(stageEntity.getWaitMode()) : null);
             internalWorkflowStageActiveDomain.setWaitSeconds(stageEntity.getWaitSeconds());
             internalWorkflowStageActiveDomains.add(internalWorkflowStageActiveDomain);
@@ -682,6 +718,7 @@ public class WorkflowService {
             internalWorkflowStageEntity.setWorkflowUrl(stageDTO.getWorkflowUrl());
             internalWorkflowStageEntity.setRunMode(stageDTO.getRunMode() != null ? stageDTO.getRunMode().name() : null);
             internalWorkflowStageEntity.setMergeBase(stageDTO.getMergeBase());
+            internalWorkflowStageEntity.setSourceBranch(stageDTO.getSourceBranch());
             internalWorkflowStageEntity.setWaitMode(stageDTO.getWaitMode() != null ? stageDTO.getWaitMode().name() : null);
             internalWorkflowStageEntity.setWaitSeconds(stageDTO.getWaitSeconds());
             stagesEntity.add(internalWorkflowStageEntity);
@@ -715,6 +752,7 @@ public class WorkflowService {
             stageDTO.setWorkflowUrl(stageEntity.getWorkflowUrl());
             stageDTO.setRunMode(stageEntity.getRunMode() != null ? InternalWorkflowStageDTO.RunMode.valueOf(stageEntity.getRunMode()) : null);
             stageDTO.setMergeBase(stageEntity.getMergeBase());
+            stageDTO.setSourceBranch(stageEntity.getSourceBranch());
             stageDTO.setWaitMode(stageEntity.getWaitMode() != null ? InternalWorkflowStageDTO.WaitMode.valueOf(stageEntity.getWaitMode()) : null);
             stageDTO.setWaitSeconds(stageEntity.getWaitSeconds());
             stages.add(stageDTO);
@@ -768,7 +806,11 @@ public class WorkflowService {
         if (stage.getTask() != null) {
             if (!title.isEmpty())
                 title.append(" - ");
-            title.append(stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.COMMIT ? "Commit" : "Pipeline");
+            title.append(switch (stage.getTask()) {
+                case COMMIT -> "Commit";
+                case WORKFLOW -> "Pipeline";
+                case BRANCH -> "Branch";
+            });
         }
 
         return title.toString();
@@ -797,11 +839,15 @@ public class WorkflowService {
                         .append(" into ").append(mergeBaseOf(stage));
         } else if (stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.WORKFLOW) {
             details.append("pipeline: ").append(stage.getWorkflowUrl());
+        } else if (stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.BRANCH) {
+            details.append("create branch ").append(stage.getTargetBranch() == null ? "(no branch)" : stage.getTargetBranch())
+                    .append(" from ").append(sourceBranchOf(stage));
         }
 
         boolean merge = stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.COMMIT
                 && stage.getCommitOperation() == InternalWorkflowStageActiveDomain.CommitOperation.MERGE;
-        if (!merge && stage.getTargetBranch() != null && !stage.getTargetBranch().isEmpty()) {
+        boolean branch = stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.BRANCH;
+        if (!merge && !branch && stage.getTargetBranch() != null && !stage.getTargetBranch().isEmpty()) {
             if (!details.isEmpty())
                 details.append(" ");
             details.append("on ").append(stage.getTargetBranch());
@@ -837,6 +883,30 @@ public class WorkflowService {
         return stage.getMergeBase() == null || stage.getMergeBase().trim().isEmpty()
                 ? DEFAULT_BRANCH
                 : stage.getMergeBase().trim();
+    }
+
+    /**
+     * The branch a branch stage's new branch starts from.
+     *
+     * @param stage the branch stage
+     * @return its source branch, or {@value #DEFAULT_BRANCH} when it has none
+     */
+    private static String sourceBranchOf(InternalWorkflowStageActiveDomain stage) {
+        return stage.getSourceBranch() == null || stage.getSourceBranch().trim().isEmpty()
+                ? DEFAULT_BRANCH
+                : stage.getSourceBranch().trim();
+    }
+
+    /**
+     * The branch whose runs a stage waiting until idle watches: for a branch
+     * stage the branch it starts from (the new one doesn't exist yet), for any
+     * other stage the branch it acts on.
+     *
+     * @param stage the waiting stage
+     * @return the branch to watch
+     */
+    private static String waitBranchOf(InternalWorkflowStageActiveDomain stage) {
+        return stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.BRANCH ? sourceBranchOf(stage) : refOf(stage);
     }
 
     /**
@@ -1157,7 +1227,7 @@ public class WorkflowService {
 
             try {
                 Instant firstCheck = now.plus(nextIdleCheckIn(wait, token));
-                stage.setNote("Waiting " + wait.toSeconds() + " s before checking the runs on " + refOf(stage));
+                stage.setNote("Waiting " + wait.toSeconds() + " s before checking the runs on " + waitBranchOf(stage));
                 return new PendingStart(stage, wait, true, now.plus(pacing.waitTimeout()), firstCheck);
             } catch (RuntimeException e) {
                 stage.finish(StageStatus.FAILED, e.getMessage(), clock.instant());
@@ -1184,7 +1254,7 @@ public class WorkflowService {
             InternalWorkflowStageActiveDomain stage = pending.stage;
             String owner = stage.getRepository().getOwner();
             String name = stage.getRepository().getName();
-            String branch = refOf(stage);
+            String branch = waitBranchOf(stage);
             try {
                 List<WorkflowRunAPI> active = gitHubClient.getActiveRuns(owner, name, branch, token);
                 if (active == null) {
@@ -1230,6 +1300,9 @@ public class WorkflowService {
                     stage.finish(StageStatus.SUCCEEDED, null, clock.instant());
                 } else if (stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.WORKFLOW) {
                     executeWorkflowStage(stage, token);
+                } else if (stage.getTask() == InternalWorkflowStageActiveDomain.StageTask.BRANCH) {
+                    executeBranchStage(stage, token);
+                    stage.finish(StageStatus.SUCCEEDED, null, clock.instant());
                 } else {
                     throw new IllegalStateException("Stage " + stage.getIndex() + " has no task");
                 }

@@ -558,12 +558,22 @@ function wfStartVersionPartButtons(defaultValue) {
     return group;
 }
 
+// The label of a stage's task, as the builder's Task dropdown shows it.
+function wfTaskLabel(task) {
+    if (task === 'COMMIT')
+        return 'Commit';
+    if (task === 'BRANCH')
+        return 'Branch';
+    return 'Pipeline';
+}
+
 // Builds a single stage row for the start modal from a stage's data-* set.
 // Each stage shows every field creation offered, pre-filled with the saved
 // value when one exists, so any of them can be adjusted before starting.
 function wfBuildStartStageRow(d, index) {
     const repoKey = (d.repoOwner || '') + '/' + (d.repoName || '');
     const isCommit = d.task === 'COMMIT';
+    const isBranch = d.task === 'BRANCH';
 
     const row = document.createElement('div');
     row.className = 'wf-start-stage';
@@ -583,6 +593,7 @@ function wfBuildStartStageRow(d, index) {
         workflowUrl: d.workflowUrl || null,
         runMode: d.runMode || null,
         mergeBase: d.mergeBase || null,
+        sourceBranch: d.sourceBranch || null,
         waitMode: d.waitMode || null,
         waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
     });
@@ -598,7 +609,7 @@ function wfBuildStartStageRow(d, index) {
     const text = document.createElement('div');
     const title = document.createElement('div');
     title.className = 'wf-stage-title';
-    title.textContent = repoKey + ' — ' + (isCommit ? 'Commit' : 'Pipeline');
+    title.textContent = repoKey + ' — ' + wfTaskLabel(d.task);
 
     const detail = document.createElement('div');
     detail.className = 'wf-stage-detail';
@@ -611,6 +622,8 @@ function wfBuildStartStageRow(d, index) {
             detail.textContent = 'set file content';
         else if (d.commitOperation === 'MERGE')
             detail.textContent = 'merge into another branch';
+    } else if (isBranch) {
+        detail.textContent = 'create a branch from another one';
     } else {
         detail.textContent = 'pipeline: ' + (d.workflowUrl || '');
     }
@@ -625,16 +638,29 @@ function wfBuildStartStageRow(d, index) {
     const fields = document.createElement('div');
     fields.className = 'wf-start-stage-fields';
 
-    // Branch: applies to both commit and pipeline stages; a merge merges it.
+    // Branch: applies to every stage; a merge merges it, a branch stage creates
+    // it (typed, since it doesn't exist yet) from the source branch.
     const configured = d.targetBranch || '';
     const isMerge = isCommit && d.commitOperation === 'MERGE';
-    fields.appendChild(wfStartField(
-        isMerge ? 'Branch to merge' : 'Branch',
-        wfStartBranchSelect(repoKey, configured),
-        configured
-            ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
-            : 'Not set at creation — choose the branch to run on.'
-    ));
+    if (isBranch) {
+        fields.appendChild(wfStartField(
+            'New branch',
+            wfStartInput('wf-start-branch', configured, 'e.g. release/1.4'),
+            configured
+                ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
+                : 'Not set at creation — type the branch to create.'
+        ));
+        fields.appendChild(wfStartField('From branch',
+            wfStartInput('wf-start-source-branch', d.sourceBranch, 'main')));
+    } else {
+        fields.appendChild(wfStartField(
+            isMerge ? 'Branch to merge' : 'Branch',
+            wfStartBranchSelect(repoKey, configured),
+            configured
+                ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
+                : 'Not set at creation — choose the branch to run on.'
+        ));
+    }
 
     // Wait before the stage starts: can be turned on or off for this run.
     const waitMode = d.waitMode || 'NONE';
@@ -701,6 +727,7 @@ function wfCollectStartValues() {
         const content = edited('.wf-start-content');
         const message = edited('.wf-start-message');
         const mergeBase = edited('.wf-start-merge-base');
+        const sourceBranch = edited('.wf-start-source-branch');
         const activePart = row.querySelector('.wf-start-version-part .wf-runmode-btn.active');
         const activeWait = row.querySelector('.wf-start-wait-mode .wf-runmode-btn.active');
         const seconds = edited('.wf-start-wait-seconds');
@@ -718,6 +745,7 @@ function wfCollectStartValues() {
             workflowUrl: base.workflowUrl || null,
             runMode: base.runMode || null,
             mergeBase: mergeBase !== undefined ? mergeBase : (base.mergeBase || null),
+            sourceBranch: sourceBranch !== undefined ? sourceBranch : (base.sourceBranch || null),
             waitMode: activeWait ? activeWait.dataset.value : (base.waitMode || null),
             waitSeconds: seconds ? parseInt(seconds, 10) : (base.waitSeconds || null)
         };
@@ -851,6 +879,7 @@ function wfLoadWorkflowIntoBuilder(card) {
             workflowUrl: d.workflowUrl || null,
             runMode: d.runMode || null,
             mergeBase: d.mergeBase || null,
+            sourceBranch: d.sourceBranch || null,
             waitMode: d.waitMode || null,
             waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
         };
@@ -879,15 +908,22 @@ function wfTaskFieldsToggle() {
 
     const commit = document.getElementById('wfCommitFields');
     const pipeline = document.getElementById('wfPipelineFields');
+    const newBranch = document.getElementById('wfNewBranchFields');
     const branch = document.getElementById('wfBranchField');
+    const branchLabel = document.getElementById('wfTargetBranchLabel');
     const wait = document.getElementById('wfWaitField');
     if (commit)
         commit.style.display = (task.value === 'COMMIT') ? 'flex' : 'none';
     if (pipeline)
         pipeline.style.display = (task.value === 'WORKFLOW') ? 'flex' : 'none';
-    // Target branch and the wait are relevant to both tasks, so they show for either.
+    if (newBranch)
+        newBranch.style.display = (task.value === 'BRANCH') ? 'flex' : 'none';
+    // Target branch and the wait are relevant to every task, so they show for any;
+    // for a branch task the target branch is the one to create.
     if (branch)
         branch.style.display = task.value ? 'flex' : 'none';
+    if (branchLabel)
+        branchLabel.textContent = (task.value === 'BRANCH') ? 'New branch (optional)' : 'Target branch (optional)';
     if (wait)
         wait.style.display = task.value ? 'flex' : 'none';
 
@@ -994,7 +1030,7 @@ function wfWaitToggle() {
 
 function wfResetEditor() {
     ['wfRepo', 'wfTask', 'wfPipeline', 'wfTargetBranch', 'wfCommitFile',
-        'wfFrPattern', 'wfFrReplacement', 'wfScContent', 'wfCommitMessage', 'wfMergeBase'].forEach(function (id) {
+        'wfFrPattern', 'wfFrReplacement', 'wfScContent', 'wfCommitMessage', 'wfMergeBase', 'wfSourceBranch'].forEach(function (id) {
         const el = document.getElementById(id);
         if (el)
             el.value = '';
@@ -1071,6 +1107,7 @@ function wfBuildStageItem(stage, index) {
     setData('workflowUrl', stage.workflowUrl);
     setData('runMode', stage.runMode);
     setData('mergeBase', stage.mergeBase);
+    setData('sourceBranch', stage.sourceBranch);
     setData('waitMode', stage.waitMode);
     setData('waitSeconds', stage.waitSeconds);
 
@@ -1087,7 +1124,7 @@ function wfBuildStageItem(stage, index) {
 
     const title = document.createElement('div');
     title.className = 'wf-stage-title';
-    title.textContent = repoLabel + ' - ' + (stage.task === 'COMMIT' ? 'Commit' : 'Pipeline');
+    title.textContent = repoLabel + ' - ' + wfTaskLabel(stage.task);
 
     const detail = document.createElement('div');
     detail.className = 'wf-stage-detail';
@@ -1101,10 +1138,12 @@ function wfBuildStageItem(stage, index) {
             detailText = 'merge ' + (stage.targetBranch || 'the branch chosen at start') + ' into ' + (stage.mergeBase || 'main');
         else
             detailText = 'set content of ' + stage.commitFilePath;
+    } else if (stage.task === 'BRANCH') {
+        detailText = 'create branch ' + (stage.targetBranch || 'chosen at start') + ' from ' + (stage.sourceBranch || 'main');
     } else {
         detailText = 'pipeline: ' + stage.workflowUrl;
     }
-    if (stage.targetBranch && stage.commitOperation !== 'MERGE') {
+    if (stage.targetBranch && stage.commitOperation !== 'MERGE' && stage.task !== 'BRANCH') {
         detailText += ' on ' + stage.targetBranch;
     }
     detailText += wfWaitText(stage);
@@ -1153,6 +1192,7 @@ function wfCollectStages() {
             workflowUrl: d.workflowUrl || null,
             runMode: d.runMode || null,
             mergeBase: d.mergeBase || null,
+            sourceBranch: d.sourceBranch || null,
             waitMode: d.waitMode || null,
             waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
         };
@@ -1369,6 +1409,7 @@ document.addEventListener('click', function (event) {
             workflowUrl: null,
             runMode: isFirst ? null : (activeRunBtn ? activeRunBtn.dataset.value : 'AFTER_PREVIOUS_FINISHES'),
             mergeBase: null,
+            sourceBranch: null,
             waitMode: null,
             waitSeconds: null
         };
@@ -1442,6 +1483,9 @@ document.addEventListener('click', function (event) {
                 return;
             }
             stage.workflowUrl = pipeline.value;
+        } else if (task.value === 'BRANCH') {
+            const sourceBranch = document.getElementById('wfSourceBranch');
+            stage.sourceBranch = sourceBranch ? sourceBranch.value.trim() || null : null;
         }
 
         list.appendChild(wfBuildStageItem(stage, list.children.length + 1));

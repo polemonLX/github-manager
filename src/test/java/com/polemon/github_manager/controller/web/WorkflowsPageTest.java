@@ -71,6 +71,25 @@ class WorkflowsPageTest {
         assertTrue(html.contains("<span>pipeline: ci.yml</span> </div>"));
     }
 
+    @Test
+    void theBuilderOffersTheBranchTaskAndCardsDescribeIt() {
+        InternalWorkflowStageDTO branch = stage(StageTask.BRANCH, null);
+        branch.setTargetBranch("release/1.4");
+        branch.setSourceBranch("dev");
+        InternalWorkflowStageDTO unchosen = stage(StageTask.BRANCH, null);
+
+        String html = squash(render(List.of(new InternalWorkflowDTO("release", List.of(branch, unchosen)))));
+
+        assertTrue(html.contains("<option value=\"BRANCH\">Branch</option>"));
+        assertTrue(html.contains("id=\"wfNewBranchFields\""));
+        assertTrue(html.contains("id=\"wfSourceBranch\""));
+        assertTrue(html.contains("data-source-branch=\"dev\""));
+        assertTrue(html.contains("polemonLX/auth — Branch"));
+        assertTrue(html.contains("<span>create branch release/1.4 from dev</span>"));
+        assertTrue(html.contains("<span>create branch chosen at start from main</span>"));
+        assertFalse(html.contains("<span> on release/1.4</span>"));
+    }
+
     private static InternalWorkflowStageDTO stage(StageTask task, CommitOperation operation) {
         InternalWorkflowStageDTO stage = new InternalWorkflowStageDTO();
         stage.setRepository(new RepositoryDTO("polemonLX", "auth"));
