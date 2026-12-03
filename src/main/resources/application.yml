@@ -1,6 +1,13 @@
 spring:
   application:
     name: github-manager
+  web:
+    resources:
+      chain:
+        strategy:
+          content:
+            enabled: true
+            paths: /css/**,/js/**
 
 server:
   port: ${SERVER_PORT:8080}
