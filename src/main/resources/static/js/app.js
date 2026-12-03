@@ -356,6 +356,182 @@ document.addEventListener('click', function (event) {
             wfLoadWorkflowIntoBuilder(card);
         return;
     }
+
+    // Export: the server answers the workflow as a JSON file to download, so
+    // the page stays where it is.
+    if (event.target.classList && event.target.classList.contains('workflow-export-btn')) {
+        const name = event.target.getAttribute('data-workflow-name');
+        if (name)
+            window.location.href = '/workflows/export?workflowName=' + encodeURIComponent(name);
+        return;
+    }
+});
+
+// Values the import accepts for each enum field of a stage, as the backend names them.
+const WF_IMPORT_VALUES = {
+    task: ['COMMIT', 'WORKFLOW', 'BRANCH'],
+    commitOperation: ['BUMP_MAVEN_VERSION', 'FIND_AND_REPLACE_REGEX', 'SET_FILE_CONTENT', 'MERGE'],
+    versionPart: ['MAJOR', 'MINOR', 'PATCH'],
+    runMode: ['AFTER_PREVIOUS_FINISHES', 'WITH_PREVIOUS'],
+    waitMode: ['NONE', 'DELAY', 'UNTIL_IDLE']
+};
+
+// Reads a workflow's JSON (as Export writes it, or a bare list of stages) into
+// a name and builder-shaped stages. Throws an Error saying what is wrong, so
+// nothing half-read reaches the builder.
+function wfParseImport(json) {
+    if (!json || !json.trim())
+        throw new Error('Paste the workflow JSON or pick its file.');
+
+    let data;
+    try {
+        data = JSON.parse(json);
+    } catch (e) {
+        throw new Error('This is not valid JSON: ' + e.message);
+    }
+
+    const stages = Array.isArray(data) ? data : (data && Array.isArray(data.stages) ? data.stages : null);
+    if (!stages || stages.length === 0)
+        throw new Error('The JSON has no stages: expected {"name": "...", "stages": [...]}.');
+
+    const text = function (value) {
+        return (value === undefined || value === null || String(value).trim() === '') ? null : String(value);
+    };
+
+    const parsed = stages.map(function (s, i) {
+        const where = 'Stage ' + (i + 1) + ': ';
+        if (!s || typeof s !== 'object' || Array.isArray(s))
+            throw new Error(where + 'must be an object.');
+        const repo = s.repository || {};
+        if (!text(repo.owner) || !text(repo.name))
+            throw new Error(where + 'needs repository.owner and repository.name.');
+
+        Object.keys(WF_IMPORT_VALUES).forEach(function (field) {
+            const value = text(s[field]);
+            if (value !== null && WF_IMPORT_VALUES[field].indexOf(value) === -1)
+                throw new Error(where + field + ' must be one of ' + WF_IMPORT_VALUES[field].join(', ') + '.');
+        });
+        if (!text(s.task))
+            throw new Error(where + 'needs a task (' + WF_IMPORT_VALUES.task.join(', ') + ').');
+        if (s.task === 'COMMIT' && !text(s.commitOperation))
+            throw new Error(where + 'a COMMIT needs a commitOperation.');
+        if (s.task === 'WORKFLOW' && !text(s.workflowUrl))
+            throw new Error(where + 'a WORKFLOW needs a workflowUrl.');
+
+        const seconds = text(s.waitSeconds) === null ? null : parseInt(s.waitSeconds, 10);
+        return {
+            repository: {owner: String(repo.owner).trim(), name: String(repo.name).trim()},
+            task: s.task,
+            commitOperation: text(s.commitOperation),
+            targetBranch: text(s.targetBranch),
+            commitFilePath: text(s.commitFilePath),
+            commitFindRegex: text(s.commitFindRegex),
+            commitContent: text(s.commitContent),
+            commitMessage: text(s.commitMessage),
+            versionPart: text(s.versionPart),
+            workflowUrl: text(s.workflowUrl),
+            // The first stage has no run mode; the others start after the previous one unless they say.
+            runMode: i === 0 ? null : (text(s.runMode) || 'AFTER_PREVIOUS_FINISHES'),
+            mergeBase: text(s.mergeBase),
+            sourceBranch: text(s.sourceBranch),
+            waitMode: text(s.waitMode),
+            waitSeconds: seconds
+        };
+    });
+
+    const waitProblem = wfWaitProblem(parsed);
+    if (waitProblem)
+        throw new Error(waitProblem);
+
+    return {
+        name: (!Array.isArray(data) && typeof data.name === 'string') ? data.name.trim() : '',
+        stages: parsed
+    };
+}
+
+// Puts an imported workflow into the builder: its stages replace the list (after
+// asking, when there are some), and its name fills the name box when it has one.
+// Answers whether it was loaded.
+function wfLoadImportIntoBuilder(workflow) {
+    const builder = document.getElementById('workflowBuilder');
+    const list = document.getElementById('wfStageList');
+    if (!builder || !list)
+        return false;
+
+    if (list.children.length > 0
+        && !confirm('Replace the ' + list.children.length + ' stage(s) in the builder with the '
+            + workflow.stages.length + ' imported?'))
+        return false;
+
+    list.innerHTML = '';
+    workflow.stages.forEach(function (stage, i) {
+        list.appendChild(wfBuildStageItem(stage, i + 1));
+    });
+
+    const nameEl = document.getElementById('wfName');
+    if (nameEl && workflow.name)
+        nameEl.value = workflow.name;
+
+    wfRenumberStages();
+    wfUpdateRunModeVisibility();
+    builder.style.display = 'block';
+    return true;
+}
+
+// Import modal: open from the builder, close, and load the JSON into the builder.
+document.addEventListener('click', function (event) {
+    const target = event.target;
+    if (!target)
+        return;
+
+    const modal = document.getElementById('importWorkflowModal');
+    if (!modal)
+        return;
+
+    if (target.id === 'wfImportBtn') {
+        const text = document.getElementById('importWorkflowText');
+        const file = document.getElementById('importWorkflowFile');
+        if (text)
+            text.value = '';
+        if (file)
+            file.value = '';
+        modal.style.display = 'block';
+        return;
+    }
+
+    if (target.id === 'importWorkflowCloseBtn' || target.id === 'importWorkflowCancelBtn' || target === modal) {
+        modal.style.display = 'none';
+        return;
+    }
+
+    if (target.id === 'importWorkflowConfirmBtn') {
+        const text = document.getElementById('importWorkflowText');
+        let workflow;
+        try {
+            workflow = wfParseImport(text ? text.value : '');
+        } catch (e) {
+            alert(e.message);
+            return;
+        }
+        if (wfLoadImportIntoBuilder(workflow))
+            modal.style.display = 'none';
+    }
+});
+
+// A picked file fills the import box, so its JSON can be seen before loading it.
+document.addEventListener('change', function (event) {
+    if (!event.target || event.target.id !== 'importWorkflowFile')
+        return;
+
+    const file = event.target.files && event.target.files[0];
+    if (!file)
+        return;
+
+    file.text().then(function (content) {
+        const text = document.getElementById('importWorkflowText');
+        if (text)
+            text.value = content;
+    });
 });
 
 // Start-workflow modal: open / cancel / confirm.

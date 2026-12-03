@@ -90,6 +90,18 @@ class WorkflowsPageTest {
         assertFalse(html.contains("<span> on release/1.4</span>"));
     }
 
+    @Test
+    void cardsCanBeExportedAndTheBuilderCanImport() {
+        String html = squash(render(List.of(new InternalWorkflowDTO("release 6.7", List.of(stage(StageTask.BRANCH, null))))));
+
+        assertTrue(html.contains("<button type=\"button\" class=\"btn workflow-export-btn\" data-workflow-name=\"release 6.7\">Export</button>"));
+        assertTrue(html.contains("id=\"wfImportBtn\""));
+        assertTrue(html.contains("id=\"importWorkflowModal\""));
+        assertTrue(html.contains("id=\"importWorkflowFile\" accept=\".json,application/json\""));
+        assertTrue(html.contains("id=\"importWorkflowText\""));
+        assertTrue(html.contains("id=\"importWorkflowConfirmBtn\">Load into builder</button>"));
+    }
+
     private static InternalWorkflowStageDTO stage(StageTask task, CommitOperation operation) {
         InternalWorkflowStageDTO stage = new InternalWorkflowStageDTO();
         stage.setRepository(new RepositoryDTO("polemonLX", "auth"));

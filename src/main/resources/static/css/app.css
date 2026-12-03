@@ -1710,3 +1710,21 @@ a.lk-li-link:hover .lk-li-name {
     font-size: 0.8rem;
     color: #8c959f;
 }
+/* Import modal: title left, close right, like the start modal; the JSON in a
+   monospace box under the file picker. */
+#importWorkflowModal .modal-header {
+    justify-content: space-between;
+    align-items: center;
+}
+
+.wf-import-text {
+    width: 100%;
+    margin-top: 12px;
+    font-family: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    font-size: 12px;
+    box-sizing: border-box;
+}
+
+.workflow-builder-header .header-actions {
+    align-items: center;
+}

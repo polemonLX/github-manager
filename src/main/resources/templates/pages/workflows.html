@@ -26,6 +26,29 @@
         </div>
     </div>
 
+    <!-- Import modal: opened by the builder's "Import JSON" button. The JSON (pasted
+         or read from a file) replaces the builder's name and stages; nothing is
+         saved until the builder's Save. -->
+    <div id="importWorkflowModal" class="modal" style="display: none;">
+        <div class="modal-content modal-content-wide">
+            <div class="modal-header">
+                <h2 class="panel-title">Import workflow (JSON)</h2>
+                <button type="button" class="modal-close" id="importWorkflowCloseBtn">&times;</button>
+            </div>
+            <div class="modal-body">
+                <p class="modal-hint">Paste a workflow's JSON (as Export downloads it), or pick the file. Its name and
+                    stages replace the ones in the builder; nothing is saved until you press Save.</p>
+                <input type="file" class="form-control" id="importWorkflowFile" accept=".json,application/json">
+                <textarea class="form-control wf-import-text" id="importWorkflowText" rows="16"
+                          placeholder='{"name": "release", "stages": [ ... ]}'></textarea>
+            </div>
+            <div class="modal-footer">
+                <button type="button" class="btn" id="importWorkflowCancelBtn">Cancel</button>
+                <button type="button" class="btn btn-primary" id="importWorkflowConfirmBtn">Load into builder</button>
+            </div>
+        </div>
+    </div>
+
     <!-- Hidden source of the branch names available per repository, so the start
          modal can build a real branch dropdown per stage without another request. -->
     <div id="wfBranchSource" hidden>
@@ -46,7 +69,10 @@
     <div id="workflowBuilder" class="panel workflow-builder" style="display: none;">
         <div class="workflow-builder-header">
             <h2 class="panel-title">New workflow</h2>
-            <button type="button" class="modal-close" id="closeWorkflowBuilderBtn">&times;</button>
+            <div class="header-actions">
+                <button type="button" class="btn" id="wfImportBtn" title="Load a workflow's name and stages from JSON">Import JSON</button>
+                <button type="button" class="modal-close" id="closeWorkflowBuilderBtn">&times;</button>
+            </div>
         </div>
         <div class="panel-body">
 
@@ -231,6 +257,8 @@
                 <div class="workflow-actions" onclick="event.preventDefault()">
                     <button type="button" class="btn btn-primary workflow-start-btn"
                             th:attr="data-workflow-name=${workflow.name}">Start</button>
+                    <button type="button" class="btn workflow-export-btn"
+                            th:attr="data-workflow-name=${workflow.name}">Export</button>
                     <button type="button" class="btn workflow-edit-btn">Modify</button>
                     <button type="button" class="btn btn-danger workflow-delete-btn"
                             hx-target="#content" hx-swap="innerHTML"

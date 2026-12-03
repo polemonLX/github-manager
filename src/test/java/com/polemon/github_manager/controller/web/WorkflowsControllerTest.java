@@ -14,7 +14,11 @@ import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
 
+import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertTrue;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.content;
+import static org.springframework.test.web.servlet.result.MockMvcResultMatchers.header;
 import static org.mockito.ArgumentMatchers.any;
 import static org.mockito.ArgumentMatchers.eq;
 import static org.mockito.Mockito.doThrow;
@@ -58,6 +62,41 @@ class WorkflowsControllerTest {
                 .andExpect(status().isBadRequest())
                 .andExpect(jsonPath("$.success").value(false))
                 .andExpect(jsonPath("$.error").value("A workflow named 'release' already exists"));
+    }
+
+    @Test
+    void exportDownloadsTheCallersWorkflowAsIndentedJsonWithoutUnsetFields() throws Exception {
+        InternalWorkflowStageDTO stage = new InternalWorkflowStageDTO();
+        stage.setRepository(new RepositoryDTO("polemonLX", "auth"));
+        stage.setTask(InternalWorkflowStageDTO.StageTask.BRANCH);
+        stage.setTargetBranch("release/6.7");
+        InternalWorkflowDTO stored = new InternalWorkflowDTO("release 6.7", List.of(stage));
+        stored.setOriginalName("old");
+        when(workflowService.getWorkflows("u1")).thenReturn(List.of(new InternalWorkflowDTO("other", List.of()), stored));
+
+        String json = mvc.perform(get("/workflows/export").param("workflowName", "release 6.7"))
+                .andExpect(status().isOk())
+                .andExpect(content().contentType(MediaType.APPLICATION_JSON))
+                .andExpect(header().string("Content-Disposition", containsString("attachment")))
+                .andExpect(header().string("Content-Disposition", containsString("filename*=UTF-8''release%206.7.json")))
+                .andExpect(jsonPath("$.name").value("release 6.7"))
+                .andExpect(jsonPath("$.stages[0].repository.owner").value("polemonLX"))
+                .andExpect(jsonPath("$.stages[0].repository.name").value("auth"))
+                .andExpect(jsonPath("$.stages[0].task").value("BRANCH"))
+                .andExpect(jsonPath("$.stages[0].targetBranch").value("release/6.7"))
+                .andExpect(jsonPath("$.originalName").doesNotExist())
+                .andExpect(jsonPath("$.stages[0].commitOperation").doesNotExist())
+                .andReturn().getResponse().getContentAsString();
+
+        assertTrue(json.contains("\n  \"stages\""));
+    }
+
+    @Test
+    void exportingAWorkflowTheCallerDoesntHaveIsA404() throws Exception {
+        when(workflowService.getWorkflows("u1")).thenReturn(List.of(new InternalWorkflowDTO("release", List.of())));
+
+        mvc.perform(get("/workflows/export").param("workflowName", "deploy"))
+                .andExpect(status().isNotFound());
     }
 
     @Test

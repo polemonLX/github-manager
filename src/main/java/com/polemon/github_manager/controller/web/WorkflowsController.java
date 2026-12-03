@@ -9,12 +9,19 @@ import com.polemon.github_manager.service.RepositoryService;
 import com.polemon.github_manager.service.WorkflowService;
 import jakarta.servlet.http.HttpServletResponse;
 import lombok.extern.slf4j.Slf4j;
+import org.springframework.http.ContentDisposition;
+import org.springframework.http.HttpHeaders;
 import org.springframework.http.HttpStatus;
+import org.springframework.http.MediaType;
 import org.springframework.http.ResponseEntity;
 import org.springframework.stereotype.Controller;
 import org.springframework.ui.Model;
 import org.springframework.web.bind.annotation.*;
+import tools.jackson.databind.ObjectMapper;
+import tools.jackson.databind.SerializationFeature;
+import tools.jackson.databind.json.JsonMapper;
 
+import java.nio.charset.StandardCharsets;
 import java.util.Map;
 
 /**
@@ -25,6 +32,11 @@ import java.util.Map;
 @Controller
 @RequestMapping("/workflows")
 public class WorkflowsController {
+
+    /**
+     * Writes exported workflows as indented JSON, so the file is easy to read and edit by hand.
+     */
+    private static final ObjectMapper EXPORT_MAPPER = JsonMapper.builder().enable(SerializationFeature.INDENT_OUTPUT).build();
 
     /**
      * The service used to retrieve tracked repositories and their pipelines.
@@ -144,6 +156,28 @@ public class WorkflowsController {
             model.addAttribute("error", e.getMessage());
             return "pages/workflows :: startWorkflowError";
         }
+    }
+
+    /**
+     * Downloads one of the caller's workflows as an indented JSON file, the
+     * same shape the builder saves and its Import loads: the name and the
+     * stages, unset fields left out.
+     *
+     * @param identity     the caller, from auth's identity token
+     * @param workflowName the name of the workflow to export
+     * @return the JSON file, or {@code 404} if the caller has no workflow with that name
+     */
+    @GetMapping("/export")
+    public ResponseEntity<byte[]> exportWorkflow(Identity identity, @RequestParam String workflowName) {
+        return workflowService.getWorkflows(identity.userId()).stream()
+                .filter(workflow -> workflow.getName().equals(workflowName))
+                .findFirst()
+                .map(workflow -> ResponseEntity.ok()
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .header(HttpHeaders.CONTENT_DISPOSITION, ContentDisposition.attachment()
+                                .filename(workflowName + ".json", StandardCharsets.UTF_8).build().toString())
+                        .body(EXPORT_MAPPER.writeValueAsBytes(new InternalWorkflowDTO(workflow.getName(), workflow.getStages()))))
+                .orElseGet(() -> ResponseEntity.notFound().build());
     }
 
     /**
