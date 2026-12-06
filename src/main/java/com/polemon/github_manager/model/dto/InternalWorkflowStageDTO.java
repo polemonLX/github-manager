@@ -95,6 +95,12 @@ public class InternalWorkflowStageDTO {
     private Integer waitSeconds;
 
     /**
+     * Set by the start dialog for a stage left out of that run; never stored.
+     * {@code null} or {@code false} means the stage runs.
+     */
+    private Boolean skip;
+
+    /**
      * The kind of action a stage performs.
      */
     @Getter

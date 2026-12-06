@@ -174,10 +174,18 @@ public class InternalWorkflowStageActiveDomain {
          */
         FAILED,
         /**
-         * The workflow stopped (by the user, or because another stage failed)
-         * while this stage was running; GitHub may still finish its run.
+         * The user stopped the workflow while this stage was running; GitHub
+         * may still finish its run.
          */
-        STOPPED
+        STOPPED,
+        /**
+         * Left out of this run when it was started.
+         */
+        SKIPPED,
+        /**
+         * Never started: the run failed or was stopped before its turn.
+         */
+        CANCELLED
     }
 
     /**

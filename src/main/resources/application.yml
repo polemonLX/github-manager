@@ -18,7 +18,6 @@ github-manager:
     url: ${DB_URL:jdbc:postgresql://localhost:5432/github_manager}
     username: ${DB_USERNAME}
     password: ${DB_PASSWORD}
-  sync-interval-ms: ${SYNC_INTERVAL_MS:300000}
   statsbar-refresh-interval-seconds: ${STATSBAR_REFRESH_INTERVAL_SECONDS:10}
   active-workflow-refresh-interval-seconds: ${ACTIVE_WORKFLOW_REFRESH_INTERVAL_SECONDS:10}
 

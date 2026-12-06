@@ -102,6 +102,32 @@ class WorkflowsPageTest {
         assertTrue(html.contains("id=\"importWorkflowConfirmBtn\">Load into builder</button>"));
     }
 
+    @Test
+    void theStartDialogPicksFiltersAndSetsValuesOnManyStages() {
+        String html = squash(render(List.of()));
+
+        assertTrue(html.contains("class=\"modal-content wf-start-dialog\""));
+        assertTrue(html.contains("id=\"wfStartSelectAll\">All</button>"));
+        assertTrue(html.contains("id=\"wfStartSelectNone\">None</button>"));
+        assertTrue(html.contains("id=\"wfStartSelectRetry\""));
+        assertTrue(html.contains("id=\"wfStartFilter\""));
+        assertTrue(html.contains("<option value=\"branch\">Branch</option>"));
+        assertTrue(html.contains("<option value=\"wait\">Wait before starting</option>"));
+        assertTrue(html.contains("<div class=\"wf-runmode\" id=\"wfBulkWaitMode\"> <button type=\"button\" class=\"wf-runmode-btn active\" data-value=\"NONE\">No wait</button>"));
+        assertTrue(html.contains("id=\"wfBulkApply\">Apply</button>"));
+    }
+
+    @Test
+    void theStartButtonCarriesTheStagesTheLastRunDidntFinish() {
+        List<InternalWorkflowDTO> workflows = List.of(new InternalWorkflowDTO("release", List.of(stage(StageTask.BRANCH, null))),
+                new InternalWorkflowDTO("deploy", List.of(stage(StageTask.BRANCH, null))));
+
+        String html = squash(render(workflows, Map.of("release", List.of(0, 3, 4))));
+
+        assertTrue(html.contains("data-workflow-name=\"release\" data-retry=\"0,3,4\">Start</button>"));
+        assertTrue(html.contains("data-workflow-name=\"deploy\">Start</button>"));
+    }
+
     private static InternalWorkflowStageDTO stage(StageTask task, CommitOperation operation) {
         InternalWorkflowStageDTO stage = new InternalWorkflowStageDTO();
         stage.setRepository(new RepositoryDTO("polemonLX", "auth"));
@@ -115,6 +141,10 @@ class WorkflowsPageTest {
     }
 
     private static String render(List<InternalWorkflowDTO> workflows) {
+        return render(workflows, Map.of());
+    }
+
+    private static String render(List<InternalWorkflowDTO> workflows, Map<String, List<Integer>> stagesToRetry) {
         ClassLoaderTemplateResolver resolver = new ClassLoaderTemplateResolver();
         resolver.setPrefix("templates/");
         resolver.setSuffix(".html");
@@ -126,6 +156,7 @@ class WorkflowsPageTest {
         Map<String, Object> model = new HashMap<>();
         model.put("repositories", List.of(new RepositoryDTO("polemonLX", "auth")));
         model.put("workflows", workflows);
+        model.put("stagesToRetry", stagesToRetry);
         model.put("stageTasks", StageTask.values());
         model.put("commitOperations", CommitOperation.values());
         model.put("runModes", InternalWorkflowStageDTO.RunMode.values());

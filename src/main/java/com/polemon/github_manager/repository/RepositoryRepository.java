@@ -47,15 +47,6 @@ public class RepositoryRepository {
     }
 
     /**
-     * Lists every stored repository.
-     *
-     * @return all repositories; empty if there are none
-     */
-    public List<RepositoryEntity> getAll() {
-        return datasource.getAll();
-    }
-
-    /**
      * Stores a new repository.
      *
      * @param repository the repository, with its id set

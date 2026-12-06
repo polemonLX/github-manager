@@ -534,10 +534,12 @@ document.addEventListener('change', function (event) {
     });
 });
 
-// Start-workflow modal: open / cancel / confirm.
-// Opening reads the clicked workflow card's stages and renders one row per
-// stage into the modal, asking for the runtime values (branch, and for a
-// Maven bump the version part) that may have been left undecided at creation.
+// Start-workflow dialog: open / pick stages / bulk edit / cancel / confirm.
+// Opening reads the clicked workflow card's stages and lists them one line
+// each: a checkbox (run the stage or leave it out), the stage, and its branch,
+// the value most often changed. "Details" opens the rest of a stage's fields.
+// The toolbar picks the stages (all, none, the last run's failures), filters
+// the list, and sets one value on many stages at once.
 let wfStartWorkflowName = null;
 
 document.addEventListener('click', function (event) {
@@ -555,7 +557,7 @@ document.addEventListener('click', function (event) {
         event.preventDefault();
         const card = startBtn.closest('.workflow-card');
         wfStartWorkflowName = startBtn.getAttribute('data-workflow-name');
-        wfPopulateStartModal(card, wfStartWorkflowName);
+        wfPopulateStartModal(card, wfStartWorkflowName, startBtn.getAttribute('data-retry'));
         modal.style.display = 'block';
         return;
     }
@@ -567,6 +569,49 @@ document.addEventListener('click', function (event) {
         return;
     }
 
+    // Pick the stages to run: all or none of the ones shown, or exactly the
+    // ones the last run didn't finish.
+    if (target.id === 'wfStartSelectAll' || target.id === 'wfStartSelectNone') {
+        wfStartVisibleRows().forEach(function (row) {
+            wfStartSetRun(row, target.id === 'wfStartSelectAll');
+        });
+        wfStartUpdateCount();
+        return;
+    }
+    if (target.id === 'wfStartSelectRetry') {
+        const retry = (modal.dataset.retry || '').split(',').filter(Boolean).map(Number);
+        wfStartRows().forEach(function (row) {
+            wfStartSetRun(row, retry.indexOf(parseInt(row.dataset.index, 10) - 1) !== -1);
+        });
+        wfStartUpdateCount();
+        return;
+    }
+
+    // Open or close the details of every stage shown, or of one
+    if (target.id === 'wfStartExpandAll') {
+        const rows = wfStartVisibleRows();
+        const open = rows.some(function (row) {
+            return !row.classList.contains('is-open');
+        });
+        rows.forEach(function (row) {
+            wfStartSetOpen(row, open);
+        });
+        target.textContent = open ? 'Collapse all' : 'Expand all';
+        return;
+    }
+    const toggle = target.closest ? target.closest('.wf-start-toggle') : null;
+    if (toggle) {
+        const row = toggle.closest('.wf-start-stage');
+        wfStartSetOpen(row, !row.classList.contains('is-open'));
+        return;
+    }
+
+    // Set one value on the checked stages shown
+    if (target.id === 'wfBulkApply') {
+        wfStartApplyBulk();
+        return;
+    }
+
     // Confirm: start the workflow, sending the per-stage runtime values as a JSON
     // body — the same way the create/edit builder submits a workflow.
     if (target.id === 'startWorkflowConfirmBtn') {
@@ -574,6 +619,12 @@ document.addEventListener('click', function (event) {
             return;
 
         const runtimeStages = wfCollectStartValues();
+        if (!runtimeStages.some(function (stage) {
+            return !stage.skip;
+        })) {
+            alert('Pick at least one stage to run.');
+            return;
+        }
         const waitProblem = wfWaitProblem(runtimeStages);
         if (waitProblem) {
             alert(waitProblem);
@@ -609,6 +660,29 @@ document.addEventListener('click', function (event) {
     }
 });
 
+// Start dialog: checking a stage, changing its wait's seconds, and switching
+// the field the bulk edit sets.
+document.addEventListener('change', function (event) {
+    const target = event.target;
+    if (!target || !target.closest || !target.closest('#startWorkflowModal'))
+        return;
+
+    if (target.classList.contains('wf-start-run')) {
+        wfStartSetRun(target.closest('.wf-start-stage'), target.checked);
+        wfStartUpdateCount();
+    } else if (target.classList.contains('wf-start-wait-seconds')) {
+        wfStartRefreshWait(target.closest('.wf-start-stage'));
+    } else if (target.id === 'wfBulkField') {
+        wfBulkFieldToggle();
+    }
+});
+
+// Start dialog: filtering the stages as the user types.
+document.addEventListener('input', function (event) {
+    if (event.target && event.target.id === 'wfStartFilter')
+        wfStartApplyFilter();
+});
+
 // Returns the branch names configured for a given "owner/name" repository,
 // read from the hidden #wfBranchSource block rendered on the page.
 function wfBranchesForRepo(repoKey) {
@@ -625,23 +699,41 @@ function wfBranchesForRepo(repoKey) {
     });
 }
 
-// Builds the start modal's body from a workflow card, one row per stage.
-function wfPopulateStartModal(card, workflowName) {
+// Builds the start dialog from a workflow card, one line per stage, every
+// stage checked. retry lists (comma-separated, from 0) the stages the last
+// run didn't finish, for the "Last run's failures" button.
+function wfPopulateStartModal(card, workflowName, retry) {
+    const modal = document.getElementById('startWorkflowModal');
     const title = document.getElementById('startWorkflowTitle');
     const container = document.getElementById('startWorkflowStages');
-    if (!container)
+    if (!modal || !container)
         return;
 
     if (title)
         title.textContent = 'Start workflow: ' + (workflowName || '');
 
-    container.innerHTML = '';
-    if (!card)
-        return;
+    modal.dataset.retry = retry || '';
+    const retryBtn = document.getElementById('wfStartSelectRetry');
+    if (retryBtn)
+        retryBtn.disabled = !retry;
+    const filter = document.getElementById('wfStartFilter');
+    if (filter)
+        filter.value = '';
+    const expand = document.getElementById('wfStartExpandAll');
+    if (expand)
+        expand.textContent = 'Expand all';
+    const result = document.getElementById('wfBulkResult');
+    if (result)
+        result.textContent = '';
+    wfBulkFieldToggle();
 
-    Array.prototype.forEach.call(card.querySelectorAll('.workflow-card-stage'), function (li, i) {
-        container.appendChild(wfBuildStartStageRow(li.dataset, i + 1));
-    });
+    container.innerHTML = '';
+    if (card) {
+        Array.prototype.forEach.call(card.querySelectorAll('.workflow-card-stage'), function (li, i) {
+            container.appendChild(wfBuildStartStageRow(li.dataset, i + 1));
+        });
+    }
+    wfStartUpdateCount();
 }
 
 // Wraps a control in a labelled .wf-field, optionally with a hint line below.
@@ -743,16 +835,20 @@ function wfTaskLabel(task) {
     return 'Pipeline';
 }
 
-// Builds a single stage row for the start modal from a stage's data-* set.
-// Each stage shows every field creation offered, pre-filled with the saved
+// Builds a single stage of the start dialog from a stage's data-* set: one
+// line with the checkbox, the stage and its branch, and below it the details
+// (closed) with every other field creation offered, pre-filled with the saved
 // value when one exists, so any of them can be adjusted before starting.
 function wfBuildStartStageRow(d, index) {
     const repoKey = (d.repoOwner || '') + '/' + (d.repoName || '');
     const isCommit = d.task === 'COMMIT';
     const isBranch = d.task === 'BRANCH';
+    const isMerge = isCommit && d.commitOperation === 'MERGE';
 
     const row = document.createElement('div');
     row.className = 'wf-start-stage';
+    if (index > 1 && d.runMode === 'WITH_PREVIOUS')
+        row.classList.add('wf-start-with-previous');
     row.dataset.index = index;
     // Stash the full saved stage so confirm can send a complete DTO stage,
     // overlaying only the fields the dialog lets the user edit.
@@ -774,15 +870,23 @@ function wfBuildStartStageRow(d, index) {
         waitSeconds: d.waitSeconds ? parseInt(d.waitSeconds, 10) : null
     });
 
-    // Header: index + stage summary, mirroring the card's stage description.
-    const head = document.createElement('div');
-    head.className = 'wf-start-stage-head';
+    // The line: checkbox, number, stage summary, branch, wait, details toggle.
+    const line = document.createElement('div');
+    line.className = 'wf-start-line';
+
+    const run = document.createElement('input');
+    run.type = 'checkbox';
+    run.className = 'wf-start-run';
+    run.checked = true;
+    run.title = 'Run this stage';
+    run.setAttribute('aria-label', 'Run stage ' + index);
 
     const badge = document.createElement('span');
     badge.className = 'wf-stage-index';
     badge.textContent = index;
 
     const text = document.createElement('div');
+    text.className = 'wf-start-summary';
     const title = document.createElement('div');
     title.className = 'wf-stage-title';
     title.textContent = repoKey + ' — ' + wfTaskLabel(d.task);
@@ -791,59 +895,68 @@ function wfBuildStartStageRow(d, index) {
     detail.className = 'wf-stage-detail';
     if (isCommit) {
         if (d.commitOperation === 'BUMP_MAVEN_VERSION')
-            detail.textContent = 'bump Maven version' + (d.versionPart ? ' (' + d.versionPart.toLowerCase() + ')' : '');
+            detail.textContent = 'bump Maven version';
         else if (d.commitOperation === 'FIND_AND_REPLACE_REGEX')
-            detail.textContent = 'find & replace (regex)';
+            detail.textContent = 'find & replace in ' + (d.commitFilePath || 'a file');
         else if (d.commitOperation === 'SET_FILE_CONTENT')
-            detail.textContent = 'set file content';
-        else if (d.commitOperation === 'MERGE')
+            detail.textContent = 'set the content of ' + (d.commitFilePath || 'a file');
+        else if (isMerge)
             detail.textContent = 'merge into another branch';
     } else if (isBranch) {
         detail.textContent = 'create a branch from another one';
     } else {
-        detail.textContent = 'pipeline: ' + (d.workflowUrl || '');
+        detail.textContent = 'pipeline: ' + (d.workflowUrl || '').substring((d.workflowUrl || '').lastIndexOf('/') + 1);
     }
+    if (row.classList.contains('wf-start-with-previous'))
+        detail.textContent += ' · with previous';
 
     text.appendChild(title);
     text.appendChild(detail);
-    head.appendChild(badge);
-    head.appendChild(text);
-    row.appendChild(head);
+    row.dataset.search = (title.textContent + ' ' + detail.textContent).toLowerCase();
 
-    // Runtime fields
+    // Branch, on the line: a merge merges it, a branch stage creates it
+    // (typed, since it doesn't exist yet), any other stage acts on it.
+    const configured = d.targetBranch || '';
+    const inline = document.createElement('label');
+    inline.className = 'wf-start-inline';
+    const inlineLabel = document.createElement('span');
+    inlineLabel.textContent = isBranch ? 'New branch' : (isMerge ? 'Merge' : 'Branch');
+    inline.appendChild(inlineLabel);
+    inline.appendChild(isBranch
+        ? wfStartInput('wf-start-branch', configured, 'e.g. release/1.4')
+        : wfStartBranchSelect(repoKey, configured));
+
+    const wait = document.createElement('span');
+    wait.className = 'wf-start-wait-badge';
+
+    const toggle = document.createElement('button');
+    toggle.type = 'button';
+    toggle.className = 'btn btn-small wf-start-toggle';
+    toggle.textContent = 'Details';
+    toggle.setAttribute('aria-expanded', 'false');
+
+    line.appendChild(run);
+    line.appendChild(badge);
+    line.appendChild(text);
+    line.appendChild(inline);
+    line.appendChild(wait);
+    line.appendChild(toggle);
+    row.appendChild(line);
+
+    // Details: every other runtime field, closed until asked for.
     const fields = document.createElement('div');
     fields.className = 'wf-start-stage-fields';
+    fields.hidden = true;
 
-    // Branch: applies to every stage; a merge merges it, a branch stage creates
-    // it (typed, since it doesn't exist yet) from the source branch.
-    const configured = d.targetBranch || '';
-    const isMerge = isCommit && d.commitOperation === 'MERGE';
-    if (isBranch) {
-        fields.appendChild(wfStartField(
-            'New branch',
-            wfStartInput('wf-start-branch', configured, 'e.g. release/1.4'),
-            configured
-                ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
-                : 'Not set at creation — type the branch to create.'
-        ));
+    if (isBranch)
         fields.appendChild(wfStartField('From branch',
             wfStartInput('wf-start-source-branch', d.sourceBranch, 'main')));
-    } else {
-        fields.appendChild(wfStartField(
-            isMerge ? 'Branch to merge' : 'Branch',
-            wfStartBranchSelect(repoKey, configured),
-            configured
-                ? 'Set to "' + configured + '" when the workflow was created — change it if needed.'
-                : 'Not set at creation — choose the branch to run on.'
-        ));
-    }
 
     // Wait before the stage starts: can be turned on or off for this run.
     const waitMode = d.waitMode || 'NONE';
     const seconds = wfStartNumber('wf-start-wait-seconds', d.waitSeconds || 30);
     const secondsField = wfStartField('Seconds (the delay, or the time between checks)', seconds);
     secondsField.classList.add('wf-start-wait-seconds-field');
-    secondsField.style.display = waitMode === 'NONE' ? 'none' : 'flex';
     fields.appendChild(wfStartField('Wait before starting', wfWaitModeButtons('wf-start-wait-mode', waitMode)));
     fields.appendChild(secondsField);
 
@@ -864,11 +977,13 @@ function wfBuildStartStageRow(d, index) {
         } else if (d.commitOperation === 'SET_FILE_CONTENT') {
             fields.appendChild(wfStartField('File path',
                 wfStartInput('wf-start-file', d.commitFilePath, 'path/to/file')));
-            fields.appendChild(wfStartField('Content',
-                wfStartTextarea('wf-start-content', d.commitContent, 'New file content')));
             fields.appendChild(wfStartField('Commit message',
                 wfStartInput('wf-start-message', d.commitMessage, 'e.g. chore: update file')));
-        } else if (d.commitOperation === 'MERGE') {
+            const content = wfStartField('Content',
+                wfStartTextarea('wf-start-content', d.commitContent, 'New file content'));
+            content.classList.add('wf-field-wide');
+            fields.appendChild(content);
+        } else if (isMerge) {
             fields.appendChild(wfStartField('Merge into',
                 wfStartInput('wf-start-merge-base', d.mergeBase, 'main')));
             fields.appendChild(wfStartField('Commit message',
@@ -877,7 +992,172 @@ function wfBuildStartStageRow(d, index) {
     }
 
     row.appendChild(fields);
+    wfStartRefreshWait(row);
     return row;
+}
+
+// All the stage rows of the start dialog, in order.
+function wfStartRows() {
+    const container = document.getElementById('startWorkflowStages');
+    return container ? Array.prototype.slice.call(container.querySelectorAll('.wf-start-stage')) : [];
+}
+
+// The stage rows the filter shows.
+function wfStartVisibleRows() {
+    return wfStartRows().filter(function (row) {
+        return !row.hidden;
+    });
+}
+
+// Checks or unchecks a stage: an unchecked one is left out of the run.
+function wfStartSetRun(row, on) {
+    const box = row.querySelector('.wf-start-run');
+    if (box)
+        box.checked = on;
+    row.classList.toggle('is-off', !on);
+}
+
+// Opens or closes a stage's details.
+function wfStartSetOpen(row, open) {
+    const fields = row.querySelector('.wf-start-stage-fields');
+    const toggle = row.querySelector('.wf-start-toggle');
+    row.classList.toggle('is-open', open);
+    if (fields)
+        fields.hidden = !open;
+    if (toggle) {
+        toggle.textContent = open ? 'Hide' : 'Details';
+        toggle.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+}
+
+// Shows only the stages whose repository, task or summary has the filter text.
+function wfStartApplyFilter() {
+    const filter = document.getElementById('wfStartFilter');
+    const text = filter ? filter.value.trim().toLowerCase() : '';
+    wfStartRows().forEach(function (row) {
+        row.hidden = text !== '' && (row.dataset.search || '').indexOf(text) === -1;
+    });
+}
+
+// Says how many stages will run, on the toolbar and on the Start button.
+function wfStartUpdateCount() {
+    const rows = wfStartRows();
+    const checked = rows.filter(function (row) {
+        const box = row.querySelector('.wf-start-run');
+        return box && box.checked;
+    }).length;
+    const count = document.getElementById('wfStartCount');
+    if (count)
+        count.textContent = checked + ' of ' + rows.length + ' stage(s) will run';
+    const confirm = document.getElementById('startWorkflowConfirmBtn');
+    if (confirm)
+        confirm.textContent = checked === rows.length ? 'Start workflow' : 'Start ' + checked + ' of ' + rows.length + ' stages';
+}
+
+// Shows a stage's wait on its line, and its seconds field only when it waits.
+function wfStartRefreshWait(row) {
+    if (!row)
+        return;
+    const active = row.querySelector('.wf-start-wait-mode .wf-runmode-btn.active');
+    const mode = active ? active.dataset.value : 'NONE';
+    const seconds = row.querySelector('.wf-start-wait-seconds');
+    const field = row.querySelector('.wf-start-wait-seconds-field');
+    const badge = row.querySelector('.wf-start-wait-badge');
+    if (field)
+        field.style.display = mode === 'NONE' ? 'none' : 'flex';
+    if (badge) {
+        badge.textContent = mode === 'DELAY' ? 'waits ' + (seconds ? seconds.value : 30) + ' s'
+            : mode === 'UNTIL_IDLE' ? 'waits for an idle branch' : '';
+        badge.hidden = mode === 'NONE';
+    }
+}
+
+// Shows the bulk edit's value box, or its wait controls when the field is
+// the wait (their seconds only when it waits).
+function wfBulkFieldToggle() {
+    const field = document.getElementById('wfBulkField');
+    const value = document.getElementById('wfBulkValue');
+    const wait = document.getElementById('wfBulkWait');
+    const seconds = document.getElementById('wfBulkWaitSeconds');
+    if (!field || !value || !wait)
+        return;
+    const isWait = field.value === 'wait';
+    value.hidden = isWait;
+    wait.hidden = !isWait;
+    if (seconds) {
+        const active = document.querySelector('#wfBulkWaitMode .wf-runmode-btn.active');
+        seconds.hidden = !active || active.dataset.value === 'NONE';
+    }
+}
+
+// Sets the bulk edit's field to its value on every checked stage the filter
+// shows that has that field, and says on how many.
+function wfStartApplyBulk() {
+    const field = document.getElementById('wfBulkField');
+    const result = document.getElementById('wfBulkResult');
+    if (!field)
+        return;
+
+    const rows = wfStartVisibleRows().filter(function (row) {
+        const box = row.querySelector('.wf-start-run');
+        return box && box.checked;
+    });
+    let applied = 0;
+
+    if (field.value === 'wait') {
+        const active = document.querySelector('#wfBulkWaitMode .wf-runmode-btn.active');
+        const mode = active ? active.dataset.value : 'NONE';
+        const seconds = parseInt(document.getElementById('wfBulkWaitSeconds').value, 10);
+        if (mode !== 'NONE' && (isNaN(seconds) || seconds < 5 || seconds > 3600)) {
+            alert('The wait must be between 5 and 3600 seconds.');
+            return;
+        }
+        rows.forEach(function (row) {
+            Array.prototype.forEach.call(row.querySelectorAll('.wf-start-wait-mode .wf-runmode-btn'), function (btn) {
+                btn.classList.toggle('active', btn.dataset.value === mode);
+            });
+            const input = row.querySelector('.wf-start-wait-seconds');
+            if (input && mode !== 'NONE')
+                input.value = seconds;
+            wfStartRefreshWait(row);
+            applied++;
+        });
+    } else {
+        const selector = {
+            branch: '.wf-start-branch',
+            message: '.wf-start-message',
+            mergeBase: '.wf-start-merge-base',
+            sourceBranch: '.wf-start-source-branch'
+        }[field.value];
+        const value = document.getElementById('wfBulkValue').value.trim();
+        rows.forEach(function (row) {
+            const control = row.querySelector(selector);
+            if (!control)
+                return;
+            wfStartSetValue(control, value);
+            applied++;
+        });
+    }
+
+    if (result)
+        result.textContent = 'Set on ' + applied + ' stage(s).';
+}
+
+// Sets a start-dialog control's value; a branch list gets the value as an
+// option when it doesn't have it yet (a branch not synced, or still to create).
+function wfStartSetValue(control, value) {
+    if (control.tagName === 'SELECT' && value) {
+        const known = Array.prototype.some.call(control.options, function (option) {
+            return option.value === value;
+        });
+        if (!known) {
+            const option = document.createElement('option');
+            option.value = value;
+            option.textContent = value;
+            control.appendChild(option);
+        }
+    }
+    control.value = value;
 }
 
 // Collects the stages from the start modal as complete, DTO-shaped stage objects
@@ -907,8 +1187,10 @@ function wfCollectStartValues() {
         const activePart = row.querySelector('.wf-start-version-part .wf-runmode-btn.active');
         const activeWait = row.querySelector('.wf-start-wait-mode .wf-runmode-btn.active');
         const seconds = edited('.wf-start-wait-seconds');
+        const run = row.querySelector('.wf-start-run');
 
         return {
+            skip: run ? !run.checked : false,
             repository: base.repository,
             task: base.task,
             commitOperation: base.commitOperation,
@@ -934,7 +1216,7 @@ function wfCollectStartValues() {
 function wfWaitProblem(stages) {
     for (let i = 0; i < stages.length; i++) {
         const stage = stages[i];
-        if (!stage.waitMode || stage.waitMode === 'NONE')
+        if (stage.skip || !stage.waitMode || stage.waitMode === 'NONE')
             continue;
         const seconds = stage.waitSeconds;
         if (seconds !== null && (isNaN(seconds) || seconds < 5 || seconds > 3600))
@@ -1540,12 +1822,10 @@ document.addEventListener('click', function (event) {
         // The wait's seconds show only when the stage waits.
         if (group && group.id === 'wfWaitMode')
             wfWaitToggle();
-        if (group && group.classList.contains('wf-start-wait-mode')) {
-            const row = group.closest('.wf-start-stage');
-            const seconds = row ? row.querySelector('.wf-start-wait-seconds-field') : null;
-            if (seconds)
-                seconds.style.display = target.dataset.value === 'NONE' ? 'none' : 'flex';
-        }
+        if (group && group.classList.contains('wf-start-wait-mode'))
+            wfStartRefreshWait(group.closest('.wf-start-stage'));
+        if (group && group.id === 'wfBulkWaitMode')
+            wfBulkFieldToggle();
         return;
     }
 

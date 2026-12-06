@@ -35,6 +35,7 @@ import java.time.ZoneOffset;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Map;
 
 import static org.junit.jupiter.api.Assertions.*;
 import static org.mockito.ArgumentMatchers.any;
@@ -232,7 +233,7 @@ class WorkflowServiceTest {
     }
 
     @Test
-    void aFailedPipelineFailsTheRunStopsItsGroupAndSkipsWhatComesAfter() throws InvalidWorkflowException {
+    void aFailedPipelineLetsItsGroupFinishThenFailsTheRunAndCancelsTheLaterGroups() throws InvalidWorkflowException {
         storedFor("u1", "release");
         InternalWorkflowStageDTO first = pipeline();
         InternalWorkflowStageDTO parallel = pipeline();
@@ -243,17 +244,91 @@ class WorkflowServiceTest {
         after.setRunMode(RunMode.AFTER_PREVIOUS_FINISHES);
         when(gitHubClient.findDispatchedRun(eq("polemonLX"), eq("auth"), eq("release.yml"), eq("main"), any(), eq("t1")))
                 .thenReturn(run(7, "completed", "failure"));
+        when(gitHubClient.findDispatchedRun(eq("polemonLX"), eq("auth"), eq("ci.yml"), eq("dev"), any(), eq("t1")))
+                .thenReturn(run(8, "in_progress", null));
+        when(gitHubClient.getRun("polemonLX", "auth", 8, "t1")).thenReturn(run(8, "completed", "success"));
 
         workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(first, parallel, after)));
         runQueued();
 
         verify(gitHubClient).dispatchWorkflow("polemonLX", "auth", "ci.yml", "dev", "t1");
+        verify(gitHubClient).getRun("polemonLX", "auth", 8, "t1");
         verify(gitHubClient, never()).updateFileContent(anyString(), anyString(), anyString(), any(), any(), anyString(), any(), anyString());
         InternalWorkflowActiveDTO run = only("u1");
         assertEquals("failed", run.getStatus());
         assertEquals("Pipeline release.yml on polemonLX/auth ended with failure", run.getError());
-        assertEquals(List.of("failed", "stopped", "waiting"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertEquals(List.of("failed", "succeeded", "cancelled"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
         assertEquals("Pipeline release.yml on polemonLX/auth ended with failure", run.getStages().getFirst().getError());
+        assertEquals(Map.of("release", List.of(0, 2)), workflowService.getStagesToRetry("u1"));
+    }
+
+    @Test
+    void aStageThatFailsToStartLetsTheRestOfItsGroupStartAndSeveralFailuresAreCounted() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO broken = commit(CommitOperation.SET_FILE_CONTENT, "A");
+        InternalWorkflowStageDTO fine = commit(CommitOperation.SET_FILE_CONTENT, "B");
+        fine.setRunMode(RunMode.WITH_PREVIOUS);
+        InternalWorkflowStageDTO alsoBroken = commit(CommitOperation.SET_FILE_CONTENT, "C");
+        alsoBroken.setRunMode(RunMode.WITH_PREVIOUS);
+        when(gitHubClient.updateFileContent(anyString(), anyString(), eq("A"), any(), any(), anyString(), any(), anyString())).thenReturn(false);
+        when(gitHubClient.updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString())).thenReturn(false);
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(broken, fine, alsoBroken)));
+        runQueued();
+
+        InternalWorkflowActiveDTO run = only("u1");
+        assertEquals("failed", run.getStatus());
+        assertEquals("Failed to commit A to polemonLX/auth (and 1 more failed stage(s))", run.getError());
+        assertEquals(List.of("failed", "succeeded", "failed"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+    }
+
+    @Test
+    void skippedStagesDontRunButStillMarkWhereTheirGroupStarts() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO skippedFirst = commit(CommitOperation.SET_FILE_CONTENT, "A");
+        skippedFirst.setSkip(true);
+        InternalWorkflowStageDTO withIt = commit(CommitOperation.SET_FILE_CONTENT, "B");
+        withIt.setRunMode(RunMode.WITH_PREVIOUS);
+        InternalWorkflowStageDTO skippedGroup = commit(CommitOperation.SET_FILE_CONTENT, "C");
+        skippedGroup.setRunMode(RunMode.AFTER_PREVIOUS_FINISHES);
+        skippedGroup.setSkip(true);
+        InternalWorkflowStageDTO last = commit(CommitOperation.SET_FILE_CONTENT, "D");
+        last.setSkip(false);
+
+        workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(skippedFirst, withIt, skippedGroup, last)));
+        assertEquals(List.of("skipped", "waiting", "skipped", "waiting"),
+                only("u1").getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        runQueued();
+
+        verify(gitHubClient, never()).updateFileContent(anyString(), anyString(), eq("A"), any(), any(), anyString(), any(), anyString());
+        verify(gitHubClient, never()).updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString());
+        InternalWorkflowActiveDTO run = only("u1");
+        assertEquals("succeeded", run.getStatus());
+        assertEquals(List.of("skipped", "succeeded", "skipped", "succeeded"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertTrue(workflowService.getStagesToRetry("u1").isEmpty());
+    }
+
+    @Test
+    void aRunWithEveryStageSkippedIsRefused() {
+        storedFor("u1", "release");
+        InternalWorkflowStageDTO skipped = pipeline();
+        skipped.setSkip(true);
+
+        InvalidWorkflowException refused = assertThrows(InvalidWorkflowException.class,
+                () -> workflowService.startWorkflow("u1", new InternalWorkflowDTO("release", List.of(skipped))));
+
+        assertEquals("Pick at least one stage to run", refused.getMessage());
+        assertTrue(queued.isEmpty());
+    }
+
+    @Test
+    void onlyEndedRunsHaveStagesToRetry() throws InvalidWorkflowException {
+        storedFor("u1", "release");
+
+        workflowService.startWorkflow("u1", workflow("release"));
+
+        assertTrue(workflowService.getStagesToRetry("u1").isEmpty());
+        assertTrue(workflowService.getStagesToRetry("u2").isEmpty());
     }
 
     @Test
@@ -308,7 +383,8 @@ class WorkflowServiceTest {
 
         InternalWorkflowActiveDTO run = only("u1");
         assertEquals("stopped", run.getStatus());
-        assertEquals(List.of("succeeded", "waiting"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertEquals(List.of("succeeded", "cancelled"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertEquals(Map.of("release", List.of(1)), workflowService.getStagesToRetry("u1"));
     }
 
     @Test
@@ -760,7 +836,7 @@ class WorkflowServiceTest {
         InternalWorkflowActiveDTO run = only("u1");
         assertEquals("failed", run.getStatus());
         assertEquals("Runs still active on main of polemonLX/auth after 60 min", run.getError());
-        assertEquals(List.of("failed", "waiting"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertEquals(List.of("failed", "cancelled"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
         assertNull(run.getStages().getFirst().getNote());
         verify(gitHubClient, never()).dispatchWorkflow(anyString(), anyString(), anyString(), anyString(), anyString());
     }
@@ -825,7 +901,7 @@ class WorkflowServiceTest {
     }
 
     @Test
-    void aWaitThatFailsKeepsTheStagesOfItsGroupStillWaitingFromStarting() throws InvalidWorkflowException {
+    void aWaitThatFailsLetsTheOtherWaitsOfItsGroupGoOn() throws InvalidWorkflowException {
         storedFor("u1", "release");
         InternalWorkflowStageDTO neverIdle = waiting(pipeline(), WaitMode.UNTIL_IDLE, 60);
         InternalWorkflowStageDTO soon = waiting(commit(CommitOperation.SET_FILE_CONTENT, "B"), WaitMode.DELAY, 30);
@@ -838,12 +914,12 @@ class WorkflowServiceTest {
         runQueued();
 
         verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("B"), any(), any(), anyString(), any(), anyString());
-        verify(gitHubClient, never()).updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString());
+        verify(gitHubClient).updateFileContent(anyString(), anyString(), eq("C"), any(), any(), anyString(), any(), anyString());
         verify(gitHubClient, never()).dispatchWorkflow(anyString(), anyString(), anyString(), anyString(), anyString());
         InternalWorkflowActiveDTO run = only("u1");
         assertEquals("failed", run.getStatus());
         assertEquals("Runs still active on main of polemonLX/auth after 60 min", run.getError());
-        assertEquals(List.of("failed", "succeeded", "stopped"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
+        assertEquals(List.of("failed", "succeeded", "succeeded"), run.getStages().stream().map(InternalWorkflowStageActiveDTO::getStatus).toList());
         assertTrue(run.getStages().stream().allMatch(stage -> stage.getNote() == null));
     }
 

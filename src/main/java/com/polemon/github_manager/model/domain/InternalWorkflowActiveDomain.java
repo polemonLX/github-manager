@@ -174,7 +174,7 @@ public class InternalWorkflowActiveDomain {
          */
         SUCCEEDED,
         /**
-         * A stage failed; the stages after it didn't run.
+         * A stage failed: the rest of its group ran, the later groups didn't.
          */
         FAILED,
         /**

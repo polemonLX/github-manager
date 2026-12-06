@@ -233,7 +233,6 @@ class RepositoriesControllerTest {
 
         verify(repositoryService).sync("u1", "polemonLX", "auth");
         verify(repositoryService).sync("u1");
-        verify(repositoryService, never()).syncAll();
     }
 
 }

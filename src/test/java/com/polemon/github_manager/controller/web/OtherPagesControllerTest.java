@@ -99,7 +99,7 @@ class OtherPagesControllerTest {
         var order = inOrder(authService, repositoryService);
         order.verify(authService).clear("u1");
         order.verify(repositoryService).clear("u1");
-        verify(repositoryService, never()).syncAll();
+        verify(repositoryService, never()).sync("u1");
     }
 
     @Test

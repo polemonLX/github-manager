@@ -4,19 +4,56 @@
 
 <div th:fragment="content">
 
-    <!-- Start-workflow modal: opened by a workflow's "Start" button. It asks for
-         the runtime values that were left undecided at creation time (e.g. the
-         branch a pipeline runs on, or a commit targets). Its body is populated by
-         JS from the clicked workflow card. -->
+    <!-- Start-workflow dialog: opened by a workflow's "Start" button. One line per
+         stage (filled in by JS from the clicked workflow card): run it or not, and
+         its branch; "Details" opens its other runtime values. The toolbar picks the
+         stages, filters them, and sets one value on many stages at once. -->
     <div id="startWorkflowModal" class="modal" style="display: none;">
-        <div class="modal-content modal-content-wide">
+        <div class="modal-content wf-start-dialog">
             <div class="modal-header">
                 <h2 class="panel-title" id="startWorkflowTitle">Start workflow</h2>
                 <button type="button" class="modal-close" id="startWorkflowCloseBtn">&times;</button>
             </div>
-            <div class="modal-body">
-                <p class="modal-hint">Confirm the values for each stage before starting. Fields left blank
-                    when the workflow was created are asked for here.</p>
+            <div class="wf-start-toolbar">
+                <div class="wf-start-toolbar-row">
+                    <span class="wf-start-toolbar-label">Run</span>
+                    <button type="button" class="btn btn-small" id="wfStartSelectAll">All</button>
+                    <button type="button" class="btn btn-small" id="wfStartSelectNone">None</button>
+                    <button type="button" class="btn btn-small" id="wfStartSelectRetry"
+                            title="Only the stages that failed, were stopped or didn't run in the last run">Last run's failures</button>
+                    <input type="search" class="form-control wf-start-filter" id="wfStartFilter"
+                           placeholder="Filter by repository or task" aria-label="Filter the stages">
+                    <button type="button" class="btn btn-small" id="wfStartExpandAll">Expand all</button>
+                    <span class="wf-start-count" id="wfStartCount"></span>
+                </div>
+                <div class="wf-start-toolbar-row">
+                    <label class="wf-start-toolbar-label" for="wfBulkField">Set</label>
+                    <select class="form-control wf-bulk-field" id="wfBulkField">
+                        <option value="branch">Branch</option>
+                        <option value="message">Commit message</option>
+                        <option value="mergeBase">Merge into</option>
+                        <option value="sourceBranch">From branch (Branch task)</option>
+                        <option value="wait">Wait before starting</option>
+                    </select>
+                    <input type="text" class="form-control wf-bulk-value" id="wfBulkValue" placeholder="Value"
+                           aria-label="Value to set">
+                    <div class="wf-bulk-wait" id="wfBulkWait" hidden>
+                        <div class="wf-runmode" id="wfBulkWaitMode">
+                            <button type="button" class="wf-runmode-btn"
+                                    th:each="waitMode : ${waitModes}"
+                                    th:classappend="${waitMode.name() == 'NONE'} ? 'active'"
+                                    th:attr="data-value=${waitMode.name()}"
+                                    th:text="${waitMode.label}"></button>
+                        </div>
+                        <input type="number" class="form-control wf-bulk-seconds" id="wfBulkWaitSeconds"
+                               min="5" max="3600" value="30" aria-label="Seconds" hidden>
+                    </div>
+                    <span class="wf-start-toolbar-label">on the checked stages shown</span>
+                    <button type="button" class="btn btn-small" id="wfBulkApply">Apply</button>
+                    <span class="wf-start-hint" id="wfBulkResult"></span>
+                </div>
+            </div>
+            <div class="modal-body wf-start-body">
                 <div id="startWorkflowStages" class="wf-start-stage-list"></div>
             </div>
             <div class="modal-footer">
@@ -256,7 +293,9 @@
                 </div>
                 <div class="workflow-actions" onclick="event.preventDefault()">
                     <button type="button" class="btn btn-primary workflow-start-btn"
-                            th:attr="data-workflow-name=${workflow.name}">Start</button>
+                            th:attr="data-workflow-name=${workflow.name},
+                                     data-retry=${stagesToRetry != null and stagesToRetry.containsKey(workflow.name)
+                                                  ? #strings.listJoin(stagesToRetry.get(workflow.name), ',') : null}">Start</button>
                     <button type="button" class="btn workflow-export-btn"
                             th:attr="data-workflow-name=${workflow.name}">Export</button>
                     <button type="button" class="btn workflow-edit-btn">Modify</button>

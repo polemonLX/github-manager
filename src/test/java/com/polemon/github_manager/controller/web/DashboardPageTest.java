@@ -117,6 +117,20 @@ class DashboardPageTest {
     }
 
     @Test
+    void stagesLeftOutAtStartAndStagesThatNeverRanSaySo() {
+        InternalWorkflowActiveDTO run = run("release", "failed", false);
+        run.setStages(List.of(stage(0, "skipped", false, null, null), stage(1, "failed", false, null, "boom"),
+                stage(2, "cancelled", false, null, null)));
+
+        String html = squash(render("active-workflow-content", Map.of("activeWorkflows", List.of(run), "anyWorkflowActive", false)));
+
+        assertTrue(html.contains("class=\"aw-stage aw-stage-skipped\""));
+        assertTrue(html.contains("> Skipped </span>"));
+        assertTrue(html.contains("class=\"aw-stage aw-stage-cancelled\""));
+        assertTrue(html.contains("> Not run </span>"));
+    }
+
+    @Test
     void actionDotsShowWhatRunsWhatIdlesAndWhatIsDisabled() {
         RepositoryDTO auth = new RepositoryDTO("polemonLX", "auth");
         auth.setActionsRunning(List.of(new ActionsRunningDTO(), new ActionsRunningDTO()));

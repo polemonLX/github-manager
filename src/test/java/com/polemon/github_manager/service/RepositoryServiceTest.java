@@ -424,27 +424,6 @@ class RepositoryServiceTest {
     }
 
     @Test
-    void syncAllUsesATokenOfAUserWhoTracksEachRepository() {
-        RepositoryEntity auth = repository("r1", "auth");
-        RepositoryEntity orphan = repository("r2", "orphan");
-        RepositoryEntity failing = repository("r3", "failing");
-        when(repositoryRepository.getAll()).thenReturn(List.of(failing, auth, orphan));
-        when(trackedRepositoryRepository.findByRepository("r1")).thenReturn(List.of(
-                new TrackedRepository("l1", "u1", "r1"), new TrackedRepository("l2", "u2", "r1")));
-        when(trackedRepositoryRepository.findByRepository("r3")).thenReturn(List.of(new TrackedRepository("l3", "u2", "r3")));
-        when(authService.getGithubToken("u2")).thenReturn("t2");
-        when(gitHubClient.getTags("polemonLX", "failing", "t2")).thenThrow(new IllegalStateException("GitHub down"));
-
-        repositoryService.syncAll();
-
-        verify(gitHubClient).getTags("polemonLX", "auth", "t2");
-        verify(repositoryRepository).update(auth);
-        verify(repositoryRepository, never()).update(orphan);
-        verify(repositoryRepository, never()).update(failing);
-        assertTrue(auth.getLastSyncedAt() > 0);
-    }
-
-    @Test
     void syncStoresWhatGitHubReturnsWithTheUsersToken() {
         RepositoryEntity auth = repository("r1", "auth");
         trackedBy("u1", auth);

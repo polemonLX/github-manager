@@ -100,6 +100,8 @@
                                 <th:block th:case="'running'">Running</th:block>
                                 <th:block th:case="'succeeded'">Done</th:block>
                                 <th:block th:case="'failed'">Failed</th:block>
+                                <th:block th:case="'skipped'">Skipped</th:block>
+                                <th:block th:case="'cancelled'">Not run</th:block>
                                 <th:block th:case="*">Stopped</th:block>
                             </span>
                         </li>

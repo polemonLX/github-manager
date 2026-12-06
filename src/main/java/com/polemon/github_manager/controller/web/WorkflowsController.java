@@ -226,6 +226,7 @@ public class WorkflowsController {
     private String answerRequest(Identity identity, Model model, String hxRequest) {
         model.addAttribute("repositories", repositoryService.getRepositories(identity.userId()));
         model.addAttribute("workflows", workflowService.getWorkflows(identity.userId()));
+        model.addAttribute("stagesToRetry", workflowService.getStagesToRetry(identity.userId()));
         model.addAttribute("stageTasks", InternalWorkflowStageDTO.StageTask.values());
         model.addAttribute("commitOperations", InternalWorkflowStageDTO.CommitOperation.values());
         model.addAttribute("runModes", InternalWorkflowStageDTO.RunMode.values());

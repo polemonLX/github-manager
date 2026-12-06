@@ -30,8 +30,9 @@ import java.util.*;
  * <p>
  * A repository is stored once, with its GitHub data as of the last sync, and
  * linked to every user who tracks it. Pages read only the database; GitHub is
- * called when a repository is added and when it is synced (by the scheduler or
- * on request).
+ * called only when a repository is added and when the user asks for a sync.
+ * Nothing syncs in the background: it spent the API calls of every user all
+ * the time, with nobody looking.
  */
 @Slf4j
 @Service
@@ -309,31 +310,6 @@ public class RepositoryService {
     public void removeRepository(String userId, RepositoryDTO repositoryDTO) {
         repositoryRepository.findByOwnerAndName(repositoryDTO.getOwner(), repositoryDTO.getName())
                 .ifPresent(repository -> untrack(userId, repository.getId()));
-    }
-
-    /**
-     * Synchronizes every stored repository, each with the token of one of the
-     * users who track it. A repository whose users have no token is skipped, and
-     * a failure on one repository is logged and doesn't stop the others.
-     * Invoked by the scheduler.
-     */
-    public void syncAll() {
-        for (RepositoryEntity repository : repositoryRepository.getAll()) {
-            Optional<String> token = trackedRepositoryRepository.findByRepository(repository.getId()).stream()
-                    .map(link -> authService.getGithubToken(link.getUserId()))
-                    .filter(Objects::nonNull)
-                    .findFirst();
-            if (token.isEmpty()) {
-                log.debug("Skipped {}/{}: none of its users has a token", repository.getOwner(), repository.getName());
-                continue;
-            }
-
-            try {
-                sync(repository, token.get());
-            } catch (RuntimeException e) {
-                log.warn("Could not sync {}/{}: {}", repository.getOwner(), repository.getName(), e.getMessage());
-            }
-        }
     }
 
     /**

@@ -38,14 +38,6 @@ class RepositoryRepositoryTest {
     }
 
     @Test
-    void getAllDelegates() {
-        List<RepositoryEntity> repositories = List.of(new RepositoryEntity("r1", "polemonLX", "auth"));
-        when(datasource.getAll()).thenReturn(repositories);
-
-        assertEquals(repositories, repository.getAll());
-    }
-
-    @Test
     void createUpdateAndDeleteDelegate() {
         RepositoryEntity entity = new RepositoryEntity("r1", "polemonLX", "auth");
 

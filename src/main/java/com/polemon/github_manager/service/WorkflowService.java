@@ -293,17 +293,47 @@ public class WorkflowService {
     }
 
     /**
+     * Tells, for each of the user's ended runs that didn't fully succeed,
+     * which stages to run again: the ones that failed, were stopped, or never
+     * started because the run ended first. Stages left out of the run are not
+     * listed.
+     *
+     * @param userId the user id
+     * @return the stage indexes (from 0) by workflow name; a run with none to retry is absent
+     */
+    public Map<String, List<Integer>> getStagesToRetry(String userId) {
+        Map<String, List<Integer>> retry = new LinkedHashMap<>();
+        Map<String, Worker> active = activeWorkflowsOf(userId);
+        synchronized (active) {
+            for (Worker worker : active.values()) {
+                if (worker.domain.isActive())
+                    continue;
+                List<Integer> indexes = worker.domain.getStages().stream()
+                        .filter(stage -> stage.getStatus() == StageStatus.FAILED || stage.getStatus() == StageStatus.STOPPED
+                                || stage.getStatus() == StageStatus.CANCELLED)
+                        .map(InternalWorkflowStageActiveDomain::getIndex)
+                        .toList();
+                if (!indexes.isEmpty())
+                    retry.put(worker.domain.getWorkflowName(), indexes);
+            }
+        }
+        return retry;
+    }
+
+    /**
      * Starts a workflow from the submitted definition, including the per-stage
      * runtime values entered in the start dialog. The workflow must exist among
      * the user's stored workflows; the submitted stages (with any start-time
-     * overrides) drive this run without changing what is persisted. The run
-     * goes on in the background and replaces the previous run of the same
-     * workflow on the dashboard.
+     * overrides) drive this run without changing what is persisted. A stage
+     * marked {@code skip} is shown as skipped and doesn't run; it still marks
+     * where its group starts. The run goes on in the background and replaces
+     * the previous run of the same workflow on the dashboard.
      *
      * @param userId   the user id
      * @param workflow the workflow name and its stages, as submitted by the start dialog
-     * @throws InvalidWorkflowException if the workflow is empty, a stage's wait is out of bounds, the user has
-     *                                  no workflow with the given name, or that workflow is still running
+     * @throws InvalidWorkflowException if the workflow is empty, every stage is skipped, a stage's wait is out
+     *                                  of bounds, the user has no workflow with the given name, or that workflow
+     *                                  is still running
      */
     public void startWorkflow(String userId, InternalWorkflowDTO workflow) throws InvalidWorkflowException {
         if (workflow == null || workflow.getName() == null || workflow.getName().trim().isEmpty())
@@ -313,12 +343,21 @@ public class WorkflowService {
         } catch (IllegalArgumentException e) {
             throw new InvalidWorkflowException(e.getMessage());
         }
+        List<InternalWorkflowStageDTO> stages = workflow.getStages();
+        long running = stages.stream().filter(stage -> !skipped(stage)).count();
+        if (running == 0)
+            throw new InvalidWorkflowException("Pick at least one stage to run");
 
         String workflowName = workflow.getName();
         if (findByName(userId, workflowName).isEmpty())
             throw new InvalidWorkflowException("Internal workflow not found: " + workflowName);
 
-        Worker worker = new Worker(userId, convertEntityToDomain(convertDtoToEntity(workflow)));
+        InternalWorkflowActiveDomain run = convertEntityToDomain(convertDtoToEntity(workflow));
+        for (int i = 0; i < stages.size(); i++) {
+            if (skipped(stages.get(i)))
+                run.getStages().get(i).setStatus(StageStatus.SKIPPED);
+        }
+        Worker worker = new Worker(userId, run);
         Map<String, Worker> active = activeWorkflowsOf(userId);
         synchronized (active) {
             Worker previous = active.get(workflowName);
@@ -327,7 +366,7 @@ public class WorkflowService {
             active.remove(workflowName);
             active.put(workflowName, worker);
         }
-        log.info("User {} started workflow '{}' ({} stage(s))", userId, LogSafe.of(workflowName), workflow.getStages().size());
+        log.info("User {} started workflow '{}' ({} of {} stage(s))", userId, LogSafe.of(workflowName), running, stages.size());
         executor.execute(worker::run);
     }
 
@@ -984,6 +1023,28 @@ public class WorkflowService {
     }
 
     /**
+     * Tells whether the start dialog left a stage out of the run.
+     *
+     * @param stage the submitted stage
+     * @return {@code true} if it is marked {@code skip}
+     */
+    private static boolean skipped(InternalWorkflowStageDTO stage) {
+        return Boolean.TRUE.equals(stage.getSkip());
+    }
+
+    /**
+     * The reason a group failed, from the errors of its failed stages.
+     *
+     * @param failures the errors, in the order the stages failed
+     * @return the first error, saying how many more stages failed
+     */
+    private static String failureText(List<String> failures) {
+        if (failures.size() == 1)
+            return failures.getFirst();
+        return failures.getFirst() + " (and " + (failures.size() - 1) + " more failed stage(s))";
+    }
+
+    /**
      * Formats a run instant for the dashboard.
      *
      * @param instant the instant, if any
@@ -1076,9 +1137,10 @@ public class WorkflowService {
 
     /**
      * Runs one workflow on a background thread: its stages group by group, a
-     * group's pipelines followed on GitHub until they all succeed. The stages
-     * of a group that wait before starting wait side by side. A failing stage
-     * fails the run and the stages that haven't started don't; stopping
+     * group's pipelines followed on GitHub until they all end. The stages of a
+     * group that wait before starting wait side by side. A failing stage
+     * doesn't stop the rest of its group, but once the group is over the run
+     * fails and the later groups don't run. Skipped stages never run. Stopping
      * interrupts the wait.
      */
     private final class Worker {
@@ -1124,7 +1186,9 @@ public class WorkflowService {
                     if (group.isEmpty())
                         break;
 
-                    runGroup(group);
+                    group.removeIf(stage -> stage.getStatus() == StageStatus.SKIPPED);
+                    if (!group.isEmpty())
+                        runGroup(group);
                     domain.clearCurrentStages();
                 }
                 domain.finish(WorkflowStatus.SUCCEEDED, null, clock.instant());
@@ -1155,27 +1219,33 @@ public class WorkflowService {
 
         /**
          * Runs a group of stages: starts them all, then waits until its
-         * pipelines' runs have succeeded. A stage without a wait starts right
+         * pipelines' runs have ended. A stage without a wait starts right
          * away; the stages that wait do it side by side, each starting as soon
          * as its own wait is over, so one stage's wait never holds up another's.
-         * Waits due at the same instant are handled in stage order.
+         * Waits due at the same instant are handled in stage order. A stage
+         * that fails is marked failed and the others carry on.
          *
          * @param group the stages, in order
-         * @throws InterruptedException if the workflow is stopped
-         * @throws IllegalStateException if a stage fails (the stages of the
-         *                               group still waiting then don't start)
+         * @throws InterruptedException  if the workflow is stopped
+         * @throws IllegalStateException once the group is over, if any of its
+         *                               stages failed
          */
         private void runGroup(List<InternalWorkflowStageActiveDomain> group) throws InterruptedException {
             String token = authService.getGithubToken(userId);
+            List<String> failures = new ArrayList<>();
             List<PendingStart> waiting = new ArrayList<>();
             try {
                 for (InternalWorkflowStageActiveDomain stage : group) {
                     checkStopped();
-                    PendingStart pending = beginWait(stage, token);
-                    if (pending == null)
-                        startStage(stage, token);
-                    else
-                        waiting.add(pending);
+                    try {
+                        PendingStart pending = beginWait(stage, token);
+                        if (pending == null)
+                            startStage(stage, token);
+                        else
+                            waiting.add(pending);
+                    } catch (RuntimeException e) {
+                        failures.add(e.getMessage());
+                    }
                 }
 
                 while (!waiting.isEmpty()) {
@@ -1189,17 +1259,25 @@ public class WorkflowService {
                         sleeper.sleep(left);
                     checkStopped();
 
-                    if (waitIsOver(next, token)) {
+                    try {
+                        if (waitIsOver(next, token)) {
+                            waiting.remove(next);
+                            next.stage.setNote(null);
+                            startStage(next.stage, token);
+                        }
+                    } catch (RuntimeException e) {
                         waiting.remove(next);
                         next.stage.setNote(null);
-                        startStage(next.stage, token);
+                        failures.add(e.getMessage());
                     }
                 }
             } finally {
                 for (PendingStart pending : waiting)
                     pending.stage.setNote(null);
             }
-            waitForPipelines(group, token);
+            waitForPipelines(group, token, failures);
+            if (!failures.isEmpty())
+                throw new IllegalStateException(failureText(failures));
         }
 
         /**
@@ -1314,15 +1392,17 @@ public class WorkflowService {
 
         /**
          * Follows the group's dispatched pipelines on GitHub until every run
-         * has succeeded, checking at the pace set by {@link Pacing}.
+         * has ended, checking at the pace set by {@link Pacing}. A run that
+         * doesn't succeed marks its stage failed and the others are still
+         * followed.
          *
-         * @param group the group's stages
-         * @param token the GitHub token to authenticate with
-         * @throws InterruptedException  if the workflow is stopped
-         * @throws IllegalStateException if a run doesn't succeed (its stage is
-         *                               marked failed)
+         * @param group    the group's stages
+         * @param token    the GitHub token to authenticate with
+         * @param failures where the errors of the stages that fail are added
+         * @throws InterruptedException if the workflow is stopped
          */
-        private void waitForPipelines(List<InternalWorkflowStageActiveDomain> group, String token) throws InterruptedException {
+        private void waitForPipelines(List<InternalWorkflowStageActiveDomain> group, String token, List<String> failures)
+                throws InterruptedException {
             List<InternalWorkflowStageActiveDomain> running = new ArrayList<>(group.stream()
                     .filter(stage -> stage.getStatus() == StageStatus.RUNNING)
                     .toList());
@@ -1340,7 +1420,9 @@ public class WorkflowService {
                         succeeded = checkPipeline(stage, token);
                     } catch (RuntimeException e) {
                         stage.finish(StageStatus.FAILED, e.getMessage(), clock.instant());
-                        throw e;
+                        failures.add(e.getMessage());
+                        stages.remove();
+                        continue;
                     }
                     if (succeeded) {
                         stage.finish(StageStatus.SUCCEEDED, null, clock.instant());
@@ -1365,13 +1447,16 @@ public class WorkflowService {
         }
 
         /**
-         * Marks the stages still running as stopped: the run no longer
-         * follows them (GitHub may still finish their runs).
+         * Marks the stages still running as stopped (the run no longer
+         * follows them, but GitHub may still finish their runs), and the ones
+         * that never started as cancelled.
          */
         private void endUnfinishedStages() {
             for (InternalWorkflowStageActiveDomain stage : domain.getStages()) {
                 if (stage.getStatus() == StageStatus.RUNNING)
                     stage.finish(StageStatus.STOPPED, null, clock.instant());
+                else if (stage.getStatus() == StageStatus.WAITING)
+                    stage.finish(StageStatus.CANCELLED, null, clock.instant());
             }
         }
 

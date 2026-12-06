@@ -13,6 +13,7 @@ import org.springframework.test.web.servlet.MockMvc;
 import org.springframework.test.web.servlet.setup.MockMvcBuilders;
 
 import java.util.List;
+import java.util.Map;
 
 import static org.hamcrest.Matchers.containsString;
 import static org.junit.jupiter.api.Assertions.assertEquals;
@@ -105,6 +106,7 @@ class WorkflowsControllerTest {
         List<InternalWorkflowDTO> workflows = List.of(new InternalWorkflowDTO("release", List.of()));
         when(repositoryService.getRepositories("u1")).thenReturn(repositories);
         when(workflowService.getWorkflows("u1")).thenReturn(workflows);
+        when(workflowService.getStagesToRetry("u1")).thenReturn(Map.of("release", List.of(2)));
 
         mvc.perform(get("/workflows"))
                 .andExpect(status().isOk())
@@ -112,6 +114,7 @@ class WorkflowsControllerTest {
                 .andExpect(model().attribute("content", "pages/workflows :: content"))
                 .andExpect(model().attribute("repositories", repositories))
                 .andExpect(model().attribute("workflows", workflows))
+                .andExpect(model().attribute("stagesToRetry", Map.of("release", List.of(2))))
                 .andExpect(model().attribute("stageTasks", InternalWorkflowStageDTO.StageTask.values()))
                 .andExpect(model().attribute("commitOperations", InternalWorkflowStageDTO.CommitOperation.values()))
                 .andExpect(model().attribute("runModes", InternalWorkflowStageDTO.RunMode.values()))
